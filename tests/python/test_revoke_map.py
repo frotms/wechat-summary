@@ -97,6 +97,44 @@ class RevokeMapTest(unittest.TestCase):
             self.assertEqual(data["counts"]["matched"], 0)
             self.assertEqual(data["counts"]["orphans"], 0)
 
+    def test_rows_of_other_sessions_are_ignored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = self.make_work(root)
+            other = "456@chatroom"
+            general = sqlite3.connect(work / "general" / "general.db")
+            general.execute("insert into revokebatchmessage values (2, 1000, ?, ?, 23, ?)",
+                            (f"{other}_{TS}_23", other, TS))
+            general.execute("insert into revokemessage values (?, 'srv-other', 1, ?, 'other original', '')",
+                            (other, TS))
+            general.commit()
+            general.close()
+            output = root / "revoke-map.json"
+            data = self.run_map(work, output)
+            self.assertEqual(data["counts"], {
+                "batch": 1, "single": 1, "matched": 2, "orphans": 1,
+            })
+            self.assertEqual(len(data["items"]), 2)
+            self.assertEqual(len(data["orphans"]), 1)
+            self.assertEqual(data["orphans"][0]["content"], "orphan original")
+
+    def test_select_rows_filters_with_where_when_column_exists(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("revoke_map_script", SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        conn = sqlite3.connect(":memory:")
+        conn.execute("create table t (session_name text, value integer)")
+        conn.executemany("insert into t values (?, ?)", [("a", 1), ("b", 2), ("a", 3)])
+        self.assertEqual(
+            [row["value"] for row in module.select_rows(conn, "t", ["value"], where=("session_name", "a"))],
+            [1, 3])
+        # Missing filter column degrades to an unfiltered select (old schema).
+        self.assertEqual(
+            len(module.select_rows(conn, "t", ["value"], where=("nope", "a"))), 3)
+        self.assertEqual(module.select_rows(conn, "missing", ["value"]), [])
+        conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

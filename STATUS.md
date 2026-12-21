@@ -45,7 +45,7 @@
 | 4.1 后端 | ⏸ 暂缓 | 代码保留，但暂不维护/未真机验证；旧实现归档在 tag `archive-main-python-4.1-2026-11-18` |
 | 脱离 `weflow-cli` | ✅ 4.2 原生 | 4.2 默认 `native-backend.py` + `native-weflow.mjs`；4.1 代码保留但不维护；`--legacy-weflow` 保留回退 |
 | 环境体检 | ✅ | `--check`、`wechat42-export.mjs doctor` |
-| 测试 | ✅ | 82 项 Node + 62 项 Python |
+| 测试 | ✅ | 88 项 Node + 77 项 Python |
 
 ### 本机验证基线（微信 4.2.0.13）
 
@@ -132,8 +132,8 @@
 ## 四、如何自检
 
 ```bash
-npm test                  # 82 项 Node 测试
-npm run test:py           # 62 项 Python 测试
+npm test                  # 88 项 Node 测试
+npm run test:py           # 77 项 Python 测试
 
 node scripts/wechat42-export.mjs doctor
 node scripts/wechat42-export.mjs audit --output "<导出目录>" --deep

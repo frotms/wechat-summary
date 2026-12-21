@@ -35,6 +35,7 @@ import {
   exportAssets,
   exportJson,
   getVersion,
+  isNativeWeflow,
   listContacts,
   listSessions,
   listVideoMedia,
@@ -799,6 +800,12 @@ function mediaDaysOf(rawMessages, time) {
  * For ranges we run it once per day that actually contains image/file
  * messages, then read the merged manifest. Wide ranges fall back to one
  * full-history extraction, with a warning.
+ *
+ * The bundled native backend (WeChat 4.2 default at 4.2) accepts `--from/--to`
+ * on `export --media`, so `auto` extracts the whole [first, last] media-day
+ * range in ONE process: every run used to re-scan the full attach tree and
+ * rebuild the video index, which dominated export time. `--media-strategy day`
+ * still forces the per-day loop for comparison.
  */
 async function extractMediaForTarget({ ctx, target, rawDir, rawMessages, time, opts, warnings }) {
   const extraNetwork = Boolean(opts.fetchArticles || opts.downloadStickers)
@@ -808,6 +815,7 @@ async function extractMediaForTarget({ ctx, target, rawDir, rawMessages, time, o
   }
 
   const strategy = opts.mediaStrategy
+  const nativeRange = isNativeWeflow(ctx)
   let runs = []
   let strategyUsed = 'day'
 
@@ -825,6 +833,16 @@ async function extractMediaForTarget({ ctx, target, rawDir, rawMessages, time, o
   } else if (time.kind === 'date') {
     if (mediaDays.includes(time.dateArg)) runs = [{ dateArg: time.dateArg }]
     strategyUsed = 'day'
+  } else if (nativeRange && strategy !== 'day') {
+    // mediaDays only contains image/file messages inside the export range.
+    // One range run covers them all (and is still bounded by the range).
+    runs = [{
+      fromArg: mediaDays[0],
+      toArg: mediaDays[mediaDays.length - 1],
+      label: mediaDays.length === 1 ? mediaDays[0] : `${mediaDays[0]}~${mediaDays[mediaDays.length - 1]}`,
+      dirName: `range-${mediaDays[0]}_${mediaDays[mediaDays.length - 1]}`,
+    }]
+    strategyUsed = 'range'
   } else {
     // mediaDays already only contains image/file messages inside the JSON
     // export's range, so per-day extraction is correct even for an open-ended
@@ -851,15 +869,17 @@ async function extractMediaForTarget({ ctx, target, rawDir, rawMessages, time, o
   let error = null
   for (let index = 0; index < runs.length; index += 1) {
     const run = runs[index]
-    const label = run.dateArg || '全量'
+    const label = run.label || run.dateArg || '全量'
     progress(opts, `    媒体抽取 ${label} (${index + 1}/${runs.length})`)
     try {
-      const runDir = join(rawDir, '_asset-runs', run.dateArg || 'full')
+      const runDir = join(rawDir, '_asset-runs', run.dirName || run.dateArg || 'full')
       await ensureDir(runDir)
       const data = await exportAssets(ctx, {
         talker: target.id,
         outputDir: runDir,
         dateArg: run.dateArg,
+        fromArg: run.fromArg,
+        toArg: run.toArg,
         limit: 0,
         fullImages: Boolean(opts.fullImages),
         timeoutMs: opts.timeoutMinutes * 60_000,

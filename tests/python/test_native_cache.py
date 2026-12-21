@@ -97,6 +97,55 @@ class NativeCacheTest(unittest.TestCase):
                 refreshed = native.file_index(work, account)
             self.assertIn("c.pdf", refreshed)
 
+    def test_video_index_reuses_fresh_cache_and_refreshes_when_stale(self):
+        from types import SimpleNamespace
+
+        class FakeStore:
+            def __init__(self, cache):
+                self.video_cache = str(cache)
+                self.refreshed = 0
+                self.loaded = 0
+
+            def refresh_video_index(self):
+                self.refreshed += 1
+
+            def video_index(self):
+                self.loaded += 1
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = root / "video_index.json"
+            cache.write_text("{}", encoding="utf-8")
+            args = SimpleNamespace(refresh_video_index=False)
+
+            store = FakeStore(cache)
+            with mock.patch.dict(os.environ, {"WEFLOW_NATIVE_VIDEO_INDEX_TTL": "3600"}):
+                native.prepare_video_index(store, args)
+            self.assertEqual((store.refreshed, store.loaded), (0, 1))
+
+            old = os.path.getmtime(cache) - 7200
+            os.utime(cache, (old, old))
+            store = FakeStore(cache)
+            with mock.patch.dict(os.environ, {"WEFLOW_NATIVE_VIDEO_INDEX_TTL": "3600"}):
+                native.prepare_video_index(store, args)
+            self.assertEqual((store.refreshed, store.loaded), (1, 0))
+
+            store = FakeStore(cache)
+            with mock.patch.dict(os.environ, {"WEFLOW_NATIVE_REFRESH_VIDEO_INDEX": "1"}):
+                native.prepare_video_index(store, args)
+            self.assertEqual(store.refreshed, 1)
+
+            store = FakeStore(cache)
+            with mock.patch.dict(os.environ, {"WEFLOW_NATIVE_VIDEO_INDEX_TTL": "3600"}):
+                native.prepare_video_index(store, SimpleNamespace(refresh_video_index=True))
+            self.assertEqual(store.refreshed, 1)
+
+            # missing cache always refreshes
+            store = FakeStore(root / "missing.json")
+            with mock.patch.dict(os.environ, {"WEFLOW_NATIVE_VIDEO_INDEX_TTL": "3600"}):
+                native.prepare_video_index(store, args)
+            self.assertEqual((store.refreshed, store.loaded), (1, 0))
+
     def test_stale_sticker_seed_is_redetected(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -4,10 +4,14 @@
  * fixture JSON from FAKE_WEFLOW_FIXTURE and implements only the commands this
  * skill calls: --version, check, sessions, contacts, media, export json/md.
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
 const args = process.argv.slice(2)
+// Optional argv log so tests can assert which flags reached the CLI.
+if (process.env.FAKE_WEFLOW_LOG) {
+  appendFileSync(process.env.FAKE_WEFLOW_LOG, `${JSON.stringify(args)}\n`, 'utf8')
+}
 const fixture = JSON.parse(readFileSync(process.env.FAKE_WEFLOW_FIXTURE, 'utf8'))
 
 function arg(name, fallback) {

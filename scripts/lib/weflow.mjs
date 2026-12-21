@@ -360,6 +360,8 @@ export async function exportAssets(ctx, options) {
     '--json',
   ]
   if (options.dateArg) args.push('--date', options.dateArg)
+  if (options.fromArg) args.push('--from', options.fromArg)
+  if (options.toArg) args.push('--to', options.toArg)
   if (options.fullImages) args.push('--full-images')
 
   const res = runWeFlow(ctx, args, { timeoutMs: options.timeoutMs, allowNonZero: true })
@@ -385,4 +387,14 @@ export async function exportAssets(ctx, options) {
 
 export function describeWeFlow(ctx) {
   return ctx?.display || ''
+}
+
+/**
+ * True when the command is the bundled native 4.2 shim instead of an external
+ * weflow-cli. The native backend filters `export --media` by `--from/--to`,
+ * so a whole range can be extracted in one process; weflow-cli's json media
+ * path is only reliable with a single `--date` and stays on the per-day loop.
+ */
+export function isNativeWeflow(ctx) {
+  return /(?:^|[\\/])native-weflow\.mjs$/i.test(String(ctx?.display || ''))
 }

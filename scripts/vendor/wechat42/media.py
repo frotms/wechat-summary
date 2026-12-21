@@ -107,17 +107,32 @@ def image_key_candidates(wxid, codes):
     return out
 
 
-def derive_image_key(attach_dir, wxid, codes):
+def derive_image_key(attach_dir, wxid, codes, candidates=None):
+    """Derive the V2 image key from one sample .dat file.
+
+    `candidates` lets callers hand over .dat files they already plan to
+    decrypt, so the common path needs no directory walk at all. Only when
+    none of them is a V2 container does it fall back to the recursive glob.
+    """
     sample = None
-    for f in glob.glob(os.path.join(attach_dir, '*', '*', 'Img', '*.dat')):
+
+    def probe(path):
         try:
-            with open(f, 'rb') as fh:
+            with open(path, 'rb') as fh:
                 head = fh.read(31)
-            if head[:6] == MAGIC_V2:
-                sample = head[15:31]
-                break
         except OSError:
-            continue
+            return None
+        return head[15:31] if head[:6] == MAGIC_V2 else None
+
+    for path in candidates or ():
+        sample = probe(path)
+        if sample:
+            break
+    if not sample:
+        for f in glob.glob(os.path.join(attach_dir, '*', '*', 'Img', '*.dat')):
+            sample = probe(f)
+            if sample:
+                break
     if not sample:
         return None
     for code, aes_key, xor_key in image_key_candidates(wxid, codes):
@@ -266,15 +281,62 @@ def _md5_base(stem):
     return stem[:-2] if stem[-2:].lower() in ('_h', '_t') else stem
 
 
-def _plan_images(attach_dir, out_dir, only_md5s=None):
-    only = {m.lower() for m in only_md5s} if only_md5s is not None else None
+def _list_image_dirs(attach_dir, months=None):
+    """List (dirpath, rel) for attach `Img` dirs, optionally limited to months.
+
+    WeChat 4.2 layout is fixed: <top>/<YYYY-MM>/Img/*.dat. scandir over that
+    shape is far cheaper than os.walk over tens of thousands of dirs, and a
+    month filter only stats the month dirs that can contain the target files.
+    Unknown layouts fall back to a full os.walk (unfiltered, to stay correct).
+    """
+    wanted = set(months) if months is not None else None
+    out = []
+
+    def structured(want):
+        found = []
+        try:
+            tops = list(os.scandir(attach_dir))
+        except OSError:
+            return found
+        for top in tops:
+            if not top.is_dir():
+                continue
+            try:
+                entries = list(os.scandir(top.path))
+            except OSError:
+                continue
+            for mon in entries:
+                if not mon.is_dir():
+                    continue
+                if want is not None and mon.name not in want:
+                    continue
+                img = os.path.join(mon.path, 'Img')
+                if not os.path.isdir(img):
+                    continue
+                found.append((img, os.path.relpath(img, attach_dir)))
+        return found
+
+    out = structured(wanted)
+    if out:
+        return out
+    if wanted is not None and structured(None):
+        # Standard layout exists; these months simply have no Img dirs.
+        return out
+    for dirpath, _dirs, _names in os.walk(attach_dir):
+        if os.path.basename(dirpath) == 'Img':
+            out.append((dirpath, os.path.relpath(dirpath, attach_dir)))
+    return out
+
+
+def _scan_image_dirs(dirs, out_dir, only):
     pending, skipped = [], 0
-    for dirpath, _dirs, names in os.walk(attach_dir):
-        if os.path.basename(dirpath) != 'Img':
-            continue
-        rel = os.path.relpath(dirpath, attach_dir)
+    for dirpath, rel in dirs:
         outdir = os.path.join(out_dir, rel)
         existing = _existing_outputs(outdir)
+        try:
+            names = os.listdir(dirpath)
+        except OSError:
+            continue
         for n in names:
             if not n.endswith('.dat'):
                 continue
@@ -287,6 +349,34 @@ def _plan_images(attach_dir, out_dir, only_md5s=None):
                 skipped += 1
                 continue
             pending.append((src, outdir))
+    return pending, skipped
+
+
+def _plan_images(attach_dir, out_dir, only_md5s=None, months=None,
+                 any_month_md5s=None):
+    """Plan image decryption.
+
+    only_md5s: md5s to decrypt (None = everything).
+    months: limit the scan to attach `<YYYY-MM>` dirs; None = all months.
+    any_month_md5s: md5s scanned across every month regardless of `months`
+        (forwarded chat records carry images from unrelated dates).
+    """
+    only = {m.lower() for m in only_md5s} if only_md5s is not None else None
+    if only is None:
+        return _scan_image_dirs(_list_image_dirs(attach_dir, months), out_dir, None)
+    any_month = {m.lower() for m in any_month_md5s} if any_month_md5s else set()
+    any_month &= only
+    if months is None or not any_month:
+        return _scan_image_dirs(_list_image_dirs(attach_dir, months), out_dir, only)
+    # Month-scoped pass first; forwarded-record md5s are then looked up in
+    # every month because their file date can differ from the message date.
+    month_only = only - any_month
+    pending, skipped = _scan_image_dirs(
+        _list_image_dirs(attach_dir, months), out_dir, month_only)
+    extra, extra_skipped = _scan_image_dirs(
+        _list_image_dirs(attach_dir, None), out_dir, any_month)
+    pending.extend(extra)
+    skipped += extra_skipped
     return pending, skipped
 
 
@@ -309,6 +399,57 @@ def _plan_wxam(images_dir, only_md5s=None):
     return pending, skipped
 
 
+KNOWN_ATTACH_DIRS = ('Img', 'Rec', 'History', 'Ann')
+
+
+def _video_scan_roots(video_roots):
+    """Yield (root, skip_dirs) pairs for video discovery.
+
+    WeChat 4.2 stores videos either directly under msg/video/<YYYY-MM>/ or in
+    msg/attach/<top>/<YYYY-MM>/Rec/... . The attach tree has tens of thousands
+    of Img/History/Ann dirs that never contain videos, so for an attach root
+    we only descend into Rec dirs via scandir (plus a pruned walk if any other
+    sub-directory type shows up).
+    """
+    for root in video_roots or []:
+        if not os.path.isdir(root):
+            continue
+        if os.path.basename(os.path.normpath(root)) != 'attach':
+            yield root, ()
+            continue
+        rec_dirs = []
+        standard_only = True
+        try:
+            tops = list(os.scandir(root))
+        except OSError:
+            tops = []
+        for top in tops:
+            if not top.is_dir():
+                continue
+            try:
+                months = list(os.scandir(top.path))
+            except OSError:
+                continue
+            for mon in months:
+                if not mon.is_dir():
+                    continue
+                try:
+                    subs = list(os.scandir(mon.path))
+                except OSError:
+                    continue
+                for sub in subs:
+                    if not sub.is_dir():
+                        continue
+                    if sub.name == 'Rec':
+                        rec_dirs.append(sub.path)
+                    elif sub.name not in KNOWN_ATTACH_DIRS:
+                        standard_only = False
+        for rec in rec_dirs:
+            yield rec, ()
+        if not standard_only:
+            yield root, ('Img', 'Rec', 'History', 'Ann')
+
+
 def build_video_index(video_roots, cache_path, progress=None):
     """为本地 mp4 建立「明文 md5 -> 路径」索引（持久化，按 mtime/size 增量）
 
@@ -322,10 +463,10 @@ def build_video_index(video_roots, cache_path, progress=None):
         except Exception:
             cache = {}
     files = []
-    for root in video_roots or []:
-        if not os.path.isdir(root):
-            continue
-        for dirpath, _dirs, names in os.walk(root):
+    for root, skip in _video_scan_roots(video_roots):
+        for dirpath, dirs, names in os.walk(root):
+            if skip:
+                dirs[:] = [d for d in dirs if d not in skip]
             for n in names:
                 if n.lower().endswith('.mp4'):
                     files.append(os.path.join(dirpath, n))
@@ -502,15 +643,23 @@ def _plan_voices(media_db, voices_dir, only_messages=None):
 
 
 def prepare_images(attach_dir, images_dir, wxid, codes, workers=None,
-                   only_md5s=None, progress=None):
+                   only_md5s=None, progress=None, months=None,
+                   any_month_md5s=None):
     """只解密指定 md5 的图片（None 表示全部）"""
     workers = workers or default_workers()
     progress = progress or (lambda p, m='': None)
-    derived = derive_image_key(attach_dir, wxid, codes)
+    pending, skipped = _plan_images(attach_dir, images_dir, only_md5s, months,
+                                    any_month_md5s)
+    if not pending:
+        # Nothing new to decrypt: skip key derivation (and its directory scan).
+        progress(1, f'图片完成 0，跳过 {skipped}，失败 0')
+        return {'total': skipped, 'ok': 0, 'skipped': skipped, 'failed': 0,
+                'formats': {}}
+    derived = derive_image_key(
+        attach_dir, wxid, codes, candidates=[src for src, _ in pending])
     if not derived:
         raise RuntimeError('无法推导图片密钥（kvcomm code 未找到或版本不匹配）')
     _, aes_key, xor_key = derived
-    pending, skipped = _plan_images(attach_dir, images_dir, only_md5s)
     progress(0, f'图片待解密 {len(pending)}，已跳过 {skipped}')
     tasks = [(c, aes_key, xor_key) for c in _chunks(pending, CHUNK_FILES)]
     ok = fail = 0

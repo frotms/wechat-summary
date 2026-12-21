@@ -14,8 +14,10 @@ from datetime import datetime
 import zstandard as zstd
 
 from .message_parser import parse_content, split_local_type
-from .media import (build_video_index, default_workers,
-                            load_video_index, prepare_video_playback)
+
+# media (Crypto) and zstandard are imported lazily: sessions/contacts/check
+# and text-only exports never need them, and importing media.py alone costs
+# ~0.2 s per backend process.
 
 TYPE_NAMES = {
     1: 'text', 3: 'image', 34: 'voice', 42: 'card', 43: 'video',
@@ -23,14 +25,22 @@ TYPE_NAMES = {
     10000: 'system', 10002: 'system',
 }
 
-_zstd = zstd.ZstdDecompressor()
+_zstd = None
+
+
+def _decompressor():
+    global _zstd
+    if _zstd is None:
+        import zstandard as zstd
+        _zstd = zstd.ZstdDecompressor()
+    return _zstd
 
 
 def dec(v):
     if isinstance(v, bytes):
         if v[:4] == b'\x28\xb5\x2f\xfd':
             try:
-                return _zstd.decompress(v).decode('utf-8', 'replace')
+                return _decompressor().decompress(v).decode('utf-8', 'replace')
             except Exception:
                 return v.decode('utf-8', 'replace')
         return v.decode('utf-8', 'replace')
@@ -242,6 +252,7 @@ class ChatStore:
     def video_index(self):
         if self._video_index is None:
             if self.video_cache and os.path.exists(self.video_cache):
+                from .media import load_video_index
                 self._video_index = load_video_index(self.video_cache)
             else:
                 self._video_index = {}
@@ -252,6 +263,7 @@ class ChatStore:
         if not self.video_roots:
             self._video_index = {}
             return {}
+        from .media import build_video_index
         self._video_index = build_video_index(
             self.video_roots, self.video_cache, progress=progress)
         return self._video_index
@@ -826,6 +838,7 @@ def export_chats(store, targets, formats, since, until, out_dir,
         tc_share = 0.0
         md5s = _video_md5s(msgs)
         if md5s and store.video_playback_dir:
+            from .media import default_workers, prepare_video_playback
             video_idx = {md5: src for md5, src in store.video_index().items()
                          if md5 in md5s}
             if video_idx:

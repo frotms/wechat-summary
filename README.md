@@ -436,11 +436,13 @@ node scripts/wechat41-export.mjs audit --output "<导出目录>" --deep
 
 ## 媒体策略为什么不是一句话
 
-`weflow-cli export md` 的图片/文件抽取只支持 `--date`（单日），不支持 `--from/--to`。所以：
+`weflow-cli export md` 的图片/文件抽取只支持 `--date`（单日），不支持 `--from/--to`。内置原生后端（4.2 默认的 `native-weflow.mjs`）的 `export --media` 支持区间，所以：
 
-- 有图片/文件的日期 ≤31 天：先拿到消息，找出**真正有图片/文件**的日期，逐日调用 `md`，再读合并后的 `manifest.json`；
-- 有媒体的日期更多：一次全量抽取，并在结果里明确告警；
+- 原生后端（默认）：`auto` 先拿到消息，找出**真正有图片/文件**的日期，用一次 `export json --media --from <首日> --to <末日>` 覆盖整个区间（`source.mediaExtraction.strategyUsed = "range"`），再读 `manifest.json`；`--media-strategy day` 仍可强制按天；
+- 外部 `weflow-cli`：有图片/文件的日期 ≤31 天逐日抽取；更多则一次全量抽取并告警；
 - 只要文字/视频：完全不碰 Python 媒体链路。
+
+原生 `--media` 里图片解密只扫描导出消息所在月份的 `msg/attach/<top>/<YYYY-MM>/Img`（转发聊天记录里的图片回退到全月扫描）；视频索引默认读 `work/video_index.json` 缓存，超过 `WEFLOW_NATIVE_VIDEO_INDEX_TTL` 秒（默认 600）或带 `--refresh` 才重建。
 
 视频单独处理：微信把视频存成 `msg/video/YYYY-MM/<md5>.mp4`（自发视频可能是 `<md5>_raw.mp4`）。skill 从消息 XML 的 `md5/rawmd5` 匹配文件并复制；不做猜测，找不到就写 `missing` 原因。
 
@@ -463,7 +465,7 @@ node scripts/wechat41-export.mjs audit --output "<导出目录>" --deep
 npm test
 ```
 
-当前 82 项 Node 测试 + 62 项 Python 测试，覆盖：
+当前 88 项 Node 测试 + 77 项 Python 测试，覆盖：
 
 - 参数解析、日期窗口、类型映射
 - 文件 appmsg / 视频 md5 / 群发送者前缀 / 链接 fallback

@@ -14,6 +14,14 @@ import { fileURLToPath } from 'node:url'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const BACKEND = join(HERE, 'native-backend.py')
+const args = process.argv.slice(2)
+
+// `--version` is answered by the shim itself; spawning Python just to print
+// a constant costs ~0.7-1 s on every export.
+if (args[0] === '--version' || args[0] === '-v') {
+  process.stdout.write('native-4.2\n')
+  process.exit(0)
+}
 
 function python() {
   return process.env.WEFLOW_NATIVE_PYTHON
@@ -26,10 +34,16 @@ if (!existsSync(command)) {
   process.exit(3)
 }
 
-const res = spawnSync(command, [BACKEND, ...process.argv.slice(2)], {
+// Drop any host-injected PYTHONPATH (e.g. an IDE's sitecustomize shim):
+// the backend only needs the venv + scripts dir, and loading foreign path
+// hooks adds ~0.2 s to every spawn.
+const childEnv = { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' }
+delete childEnv.PYTHONPATH
+
+const res = spawnSync(command, [BACKEND, ...args], {
   stdio: 'inherit',
   windowsHide: true,
-  env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' },
+  env: childEnv,
 })
 if (res.error) {
   console.error(`native backend: ${res.error.message}`)

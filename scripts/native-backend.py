@@ -37,26 +37,66 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 from vendor.wechat42.export import ChatStore  # noqa: E402
-from lib.v2_decode import MAGIC, clean_account_id, decode_v2_file, find_codes  # noqa: E402
-from lib.net import fetch_article, fetch_sticker, image_ext  # noqa: E402
-from lib.sticker import (  # noqa: E402
-    any_sticker_file,
-    derive_key as derive_sticker_key,
-    find_seed as find_sticker_seed,
-    prepare_sticker,
-    sticker_cache_dirs,
-)
 
-try:
-    from vendor.wechat42.media import (  # noqa: E402
-        prepare_images,
-        prepare_wxam,
-        resolve_ffmpeg,
-    )
-except Exception:  # pragma: no cover
-    prepare_images = None
-    prepare_wxam = None
-    resolve_ffmpeg = None
+# Heavy optional helpers (network, sticker crypto, image crypto) are resolved
+# lazily on first use: `--version` / `check` / `sessions` / `contacts` and
+# text-only exports should not pay their import cost on every process start.
+# They stay module-level names so tests and callers can patch them.
+
+
+def fetch_article(*args, **kwargs):
+    from lib.net import fetch_article as impl
+    return impl(*args, **kwargs)
+
+
+def fetch_sticker(*args, **kwargs):
+    from lib.net import fetch_sticker as impl
+    return impl(*args, **kwargs)
+
+
+def sticker_cache_dirs(*args, **kwargs):
+    from lib.sticker import sticker_cache_dirs as impl
+    return impl(*args, **kwargs)
+
+
+def any_sticker_file(*args, **kwargs):
+    from lib.sticker import any_sticker_file as impl
+    return impl(*args, **kwargs)
+
+
+def find_sticker_seed(*args, **kwargs):
+    from lib.sticker import find_seed as impl
+    return impl(*args, **kwargs)
+
+
+def derive_sticker_key(*args, **kwargs):
+    from lib.sticker import derive_key as impl
+    return impl(*args, **kwargs)
+
+
+def prepare_sticker(*args, **kwargs):
+    from lib.sticker import prepare_sticker as impl
+    return impl(*args, **kwargs)
+
+
+def prepare_images(*args, **kwargs):
+    from vendor.wechat42.media import prepare_images as impl
+    return impl(*args, **kwargs)
+
+
+def prepare_wxam(*args, **kwargs):
+    from vendor.wechat42.media import prepare_wxam as impl
+    return impl(*args, **kwargs)
+
+
+def resolve_ffmpeg(*args, **kwargs):
+    from vendor.wechat42.media import resolve_ffmpeg as impl
+    return impl(*args, **kwargs)
+
+
+def _v2_decode():
+    from lib import v2_decode
+    return v2_decode
 
 
 def ensure_utf8():
@@ -219,11 +259,30 @@ def to_weflow(item, store=None, files=None):
     }
 
 
+def message_months(msgs):
+    """Local `YYYY-MM` months touched by these messages."""
+    months = set()
+    for item in msgs:
+        ts = item.get("ts")
+        if not ts:
+            continue
+        try:
+            months.add(datetime.fromtimestamp(int(ts)).strftime("%Y-%m"))
+        except (OverflowError, OSError, ValueError):
+            continue
+    return months
+
+
 def prepare_target_images(store, work: Path, account: Path, msgs):
-    """Decrypt only the image md5s referenced by these messages."""
-    if prepare_images is None:
-        return
+    """Decrypt only the image md5s referenced by these messages.
+
+    Plain image messages live in attach/<top>/<message month>/Img, so the scan
+    is limited to the months of the exported messages. Images inside forwarded
+    chat records are looked up in every month (their file month can differ
+    from the record's message month).
+    """
     md5s = set()
+    any_month_md5s = set()
     for item in msgs:
         if item.get("kind") == "image":
             md5 = str(item.get("image_md5") or "").lower()
@@ -238,18 +297,22 @@ def prepare_target_images(store, work: Path, account: Path, msgs):
             md5 = str(record.get("md5") or "").lower()
             if md5:
                 md5s.add(md5)
+                any_month_md5s.add(md5)
                 stem = store.hardlink_stem(md5, "image")
                 if stem:
                     md5s.add(stem.lower())
+                    any_month_md5s.add(stem.lower())
     if not md5s:
         return
     attach = account / "msg" / "attach"
     if not attach.is_dir():
         return
     try:
-        wxid = store.self_info().get("wxid") or clean_account_id(account.name)
-        prepare_images(str(attach), str(work / "_images"), wxid, find_codes(),
-                       only_md5s=md5s)
+        v2 = _v2_decode()
+        wxid = store.self_info().get("wxid") or v2.clean_account_id(account.name)
+        prepare_images(str(attach), str(work / "_images"), wxid, v2.find_codes(),
+                       only_md5s=md5s, months=message_months(msgs),
+                       any_month_md5s=any_month_md5s)
         # `prepare_images` writes WXGF/H.265 payloads as .hevc. Convert them to
         # JPEG so the normal image index can find and copy them.
         if prepare_wxam:
@@ -303,7 +366,7 @@ def prepare_target_stickers(work: Path, account: Path, msgs):
     sample = any_sticker_file(dirs)
     if not sample:
         return {}
-    wxid = clean_account_id(account.name)
+    wxid = _v2_decode().clean_account_id(account.name)
     seed_file = work / "_native_sticker_seed"
     seed = ""
     seed_source = "cache"
@@ -435,7 +498,7 @@ def write_assets(store, msgs, output: Path, talker: str, account: Path, work: Pa
     }
     files = file_index(work, account)
     v2_codes = None
-    wxid = clean_account_id(account.name)
+    wxid = _v2_decode().clean_account_id(account.name)
     images_dir = assets / "images"
     files_dir = assets / "files"
     videos_dir = assets / "videos"
@@ -475,15 +538,16 @@ def write_assets(store, msgs, output: Path, talker: str, account: Path, work: Pa
             source = item.get("media") or ""
             md5 = item.get("video_md5") or ""
             if source:
+                v2 = _v2_decode()
                 try:
                     with open(source, "rb") as handle:
-                        is_v2 = handle.read(6) == MAGIC
+                        is_v2 = handle.read(6) == v2.MAGIC
                 except OSError:
                     is_v2 = False
                 if is_v2:
                     if v2_codes is None:
-                        v2_codes = find_codes()
-                    decoded = decode_v2_file(
+                        v2_codes = v2.find_codes()
+                    decoded = v2.decode_v2_file(
                         source, str(work / "_videos_v2"), wxid, v2_codes)
                     if decoded:
                         source = decoded
@@ -665,15 +729,46 @@ def cmd_contacts(args):
     return 0
 
 
+def prepare_video_index(store, args):
+    """Use the persisted video index unless it is missing or stale.
+
+    `build_video_index` walks msg/video + attach and re-hashes new files; a
+    `--media` export does not need that on every run. Refresh only when
+    explicitly requested (`--refresh-video-index` / WEFLOW_NATIVE_REFRESH_VIDEO_INDEX)
+    or when the cache is older than WEFLOW_NATIVE_VIDEO_INDEX_TTL seconds
+    (default 600, same as the file index). `load_video_index` already drops
+    entries whose files no longer exist.
+    """
+    force = (args.refresh_video_index
+             or os.environ.get("WEFLOW_NATIVE_REFRESH_VIDEO_INDEX") == "1")
+    if force:
+        store.refresh_video_index()
+        return
+    cache = store.video_cache
+    try:
+        ttl = max(0, int(os.environ.get("WEFLOW_NATIVE_VIDEO_INDEX_TTL", "600")))
+    except ValueError:
+        ttl = 600
+    stale = True
+    if cache and os.path.exists(cache):
+        try:
+            stale = (time.time() - os.path.getmtime(cache)) > ttl
+        except OSError:
+            stale = True
+    if stale:
+        store.refresh_video_index()
+    else:
+        store.video_index()
+
+
 def cmd_export(args):
     _cfg, work, account = context()
     store = make_store(work, account)
     since = args.date or args.since or None
     until = args.date or args.until or None
     limit = int(args.limit or 0) or None
-    if (args.media or args.refresh_video_index
-            or os.environ.get("WEFLOW_NATIVE_REFRESH_VIDEO_INDEX") == "1"):
-        store.refresh_video_index()
+    if args.media or args.refresh_video_index:
+        prepare_video_index(store, args)
     msgs = store.messages(args.talker, since=since, until=until, limit=limit)
     boundary = export_boundary(store, args.talker, since, until)
     if not msgs:

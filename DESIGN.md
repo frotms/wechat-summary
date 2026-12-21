@@ -335,21 +335,23 @@ flowchart TD
 
 ### 6.3 媒体抽取策略
 
-`weflow-cli export md` 的 Python 路径只接受 `--date`，不接受 `--from/--to`。因此：
+`weflow-cli export md` 的 Python 路径只接受 `--date`，不接受 `--from/--to`。内置原生后端（`native-weflow.mjs` → `native-backend.py`）的 `export --media` 支持 `--from/--to`，所以 `auto` 对原生后端一次抽取整个区间：
 
 ```text
 先 export json 拿到范围内消息
   -> 找出含 image/file 消息的本地日期集合 mediaDays
   -> strategy=auto:
-       mediaDays <= 31: 逐日 export md --date
-       mediaDays >  31: 一次 export md（全量）+ 告警
-  -> strategy=day:  对 mediaDays 逐日 export md
-  -> strategy=full: 一次 export md（全量）
+       原生后端: 一次 export json --media --from <首日> --to <末日>（strategyUsed=range）
+       weflow-cli: mediaDays <= 31 逐日 --date；> 31 一次全量 + 告警（strategyUsed=day/full）
+  -> strategy=day:  对 mediaDays 逐日 export --date（原生后端也支持，用于对照）
+  -> strategy=full: 一次 export --media（全量，不带 from/to）
   -> strategy=none: 不抽取
-  -> 读 <talker>_assets/manifest.json（weflow-cli 会合并多次导出的清单）
+  -> 读 <talker>_assets/manifest.json 以及 raw/_asset-runs/*/<talker>_assets/manifest.json 合并
 ```
 
-为什么逐日而不是逐条：`export md` 一次会扫描缓存与账号媒体索引，逐条调用成本高；逐日只在**有媒体**的日期跑，通常远少于总天数。
+为什么原生后端合并成一次：每次 `--media` 进程都要扫描 `msg/attach` 的月份目录、`derive_image_key` 采样、检查视频索引；按天跑会把这几项全量扫描重复 N 次（实测 5 天 ≈ 200 s，合并后 ≈ 5 s）。区间仍由 `--from/--to` 限定，只处理本次范围内的图片/文件。
+
+为什么 `day` 仍保留：外部 `weflow-cli` 的 json media 路径只在单日 `--date` 下可靠；原生后端保留 `--media-strategy day` 用于对照/排查。
 
 为什么全量要告警：全量抽取会把该会话历史上所有图片/文件落盘，可能很大，且与本次时间范围无关。
 
@@ -568,14 +570,18 @@ revokebatchmessage(local_id, batch_id, msg_unique_id, session_name,
 ## 9. 性能
 
 - `export json` 一次读完整时间范围；大范围建议用 `--days` 收窄。
-- 媒体抽取按**有媒体的日期**，而不是逐条消息。
+- 媒体抽取按**有媒体的日期**，而不是逐条消息；原生后端把整个 `[首日, 末日]` 合并成一次 `export --media`（`strategyUsed=range`），外部 weflow-cli 仍按天。
+- 原生 `--media` 的图片规划只遍历导出消息所在月份的 `attach/<top>/<YYYY-MM>/Img`（转发记录里的图片 md5 例外，跨月回退全量），并在无待解密文件时跳过 `derive_image_key`；`derive_image_key` 优先探测本次待解密的候选 `.dat`，不做递归 glob。
+- 视频索引 `work/video_index.json` 按 mtime/size 增量；`--media` 默认直接读缓存（`load_video_index`），只有缓存缺失、超过 `WEFLOW_NATIVE_VIDEO_INDEX_TTL`（默认 600 秒）或显式刷新（`--refresh-video-index` / `WEFLOW_NATIVE_REFRESH_VIDEO_INDEX=1`）才重建。重建时 `attach` 只下钻 `Rec` 目录。
+- `native-weflow.mjs --version` 直接输出常量不启动 Python；shim 启动 Python 时清掉宿主 `PYTHONPATH`。`native-backend.py` 与 `export.py` 懒加载 `media`/`net`/`sticker`/`zstandard`，纯文本导出不付这部分启动成本。
+- 本机实测（2026-12-18，492 会话、30 天单群）：纯文本 35 s → 7–8 s；全类型含媒体 ≈228 s → 26 s（冷缓存）/ 20–25 s（热缓存），其中媒体抽取单次 ≈5 s。
 - 视频扫描是本地目录遍历，最多 25 万文件；超过会截断并告警。
 - 图片/文件在 `raw/` 与 `media/` 之间优先硬链接（`raw/` 已是 weflow-cli 写出的副本）；**视频从微信源复制**，避免编辑导出文件反向修改 `msg/video`。`--prune-raw` 可删除 `raw/` 目录项（图片/文件的硬链接不会额外占空间）。
 - HTML 默认最多 5 万条；超过则跳过 HTML 并告警，JSONL/Markdown 不受影响。
 
 ## 10. 测试矩阵
 
-`npm test` 当前 82 项 Node 测试 + 62 项 Python 测试，全部通过。
+`npm test` 当前 88 项 Node 测试 + 77 项 Python 测试，全部通过。
 
 | 编号 | 测试 | 覆盖 |
 | --- | --- | --- |
@@ -634,6 +640,9 @@ revokebatchmessage(local_id, batch_id, msg_unique_id, session_name,
 | TC-053 | 原生后端 4.2 实测 | `--weflow native-weflow.mjs`：文字 9/9、图片 2/2、文件 3/3、语音 4/4、视频 1/1；audit 通过 |
 | TC-054 | 4.1 原生解密 | 合成 SQLCipher DB：`wechat41-decrypt.py` 解到 `work/`，`native-backend.py` 导出 `serverId/rawContent` 正确 |
 | TC-055 | native-only setup | `setup` 默认只生成 `work/`（sandbox null）；导出/doctor 在无 sandbox 下通过 |
+| TC-056 | 原生媒体区间合并 | `media-range.test.mjs`：native shim 一次 `--from/--to` 抽取（`strategyUsed=range`）；假 CLI 仍逐日 `--date`；`--media-strategy day` 强制逐日；`--version` 不 spawn Python |
+| TC-057 | 月度图片规划 | `test_media_planning.py`：`_list_image_dirs`/`_plan_images` 只扫目标月份；转发记录 md5 跨月回退；无待解密时跳过 `derive_image_key`；候选采样优先 |
+| TC-058 | 视频索引缓存与扫描收窄 | `test_media_planning.py`/`test_native_cache.py`：attach 只扫 `Rec`（未知子目录保留回退）；`prepare_video_index` 命中 TTL 缓存、过期/强制/缺失时刷新 |
 
 端到端测试用 `tests/fixtures/fake-weflow.mjs` 模拟 `weflow-cli` 的 CLI 契约，并构造一个合成微信账号目录（`db_storage/message/message_0.db` + `msg/video/2026-01/<md5>.mp4`），因此无需真实微信数据即可回归。
 
@@ -643,7 +652,7 @@ revokebatchmessage(local_id, batch_id, msg_unique_id, session_name,
 2. **work/ 新鲜度**：默认按源库 `.db`/`-wal`/`keys.json` 指纹自动重建；`--no-refresh` 可读旧快照。微信内存中尚未落盘的消息仍无法保证读到。
 3. **4.1 语音**：4.2 已导出 WAV（`media/voice/` + `<audio>`）；4.1 走 `wechat41-export.mjs` 自动生成映射，代码路径已实现，但本机无 4.1 数据，真机验证待补。
 4. **实时库一致性**：普通 `audit` 已用 `coverage.boundary` 并扣除同秒尾部行；旧导出无边界时仍可能误报。
-5. **宽范围媒体**：>31 天默认全量抽取，可能慢/占空间；可用 `--media-strategy day` 或收窄范围。
+5. **宽范围媒体**：原生后端 `auto` 一次抽取整个媒体区间（只含本次范围的图片/文件）；外部 weflow-cli >31 天默认全量抽取，可能慢/占空间，可用 `--media-strategy day` 或收窄范围。
 6. **微信版本**：重点验证 Windows 微信 4.x；3.x、macOS、Linux 未验证。
 7. **会话列表上限**：`sessions` 最多取 1000 条；超出时用 `--target <id>` 直接指定。
 8. **公众号/系统账号**：默认不参与 `--all-persons`；需要时显式 `--target`、`--include-official`，或用 `--all-official` 批量导出。

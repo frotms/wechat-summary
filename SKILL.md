@@ -517,12 +517,12 @@ node scripts/wechat41-export.mjs audit --output "<导出目录>" --deep
 
 ## 媒体策略（重要）
 
-`weflow-cli export md` 只支持 `--date`（单日），不支持 `--from/--to`。所以本 skill 用 `--media-strategy` 控制：
+`weflow-cli export md` 只支持 `--date`（单日），不支持 `--from/--to`；内置原生后端（`native-weflow.mjs`）的 `export --media` 支持 `--from/--to`。所以本 skill 用 `--media-strategy` 控制：
 
 | 策略 | 行为 | 适用 |
 | --- | --- | --- |
-| `auto`（默认） | 有图片/文件的日期 ≤31 天：逐日抽取；更多：一次全量抽取 | 大多数情况 |
-| `day` | 按有媒体的日期逐日抽取 | 范围宽但媒体分散，愿意多跑几次 |
+| `auto`（默认） | 原生后端：一次抽取 `[首个媒体日, 末个媒体日]` 区间（`strategyUsed=range`）；外部 weflow-cli：有图片/文件的日期 ≤31 天逐日，更多一次全量 | 大多数情况 |
+| `day` | 按有媒体的日期逐日抽取 | 范围宽但媒体分散，愿意多跑几次；原生后端对照排查 |
 | `full` | 一次抽取该会话全部历史媒体 | 要完整备份整个会话 |
 | `none` | 不抽取图片/文件；文字和视频仍可导出 | 只要文字、或 Python 不可用 |
 

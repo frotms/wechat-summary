@@ -61,7 +61,7 @@ def table_columns(conn, table: str):
         return []
 
 
-def select_rows(conn, table: str, wanted: list[str]):
+def select_rows(conn, table: str, wanted: list[str], where: tuple[str, object] = None):
     cols = table_columns(conn, table)
     if not cols:
         return []
@@ -69,8 +69,12 @@ def select_rows(conn, table: str, wanted: list[str]):
     if not present:
         return []
     sql = f'SELECT {", ".join(present)} FROM "{table}"'
+    params = []
+    if where and where[0] in cols:
+        sql += f' WHERE "{where[0]}" = ?'
+        params.append(where[1])
     try:
-        return [dict(zip(present, row)) for row in conn.execute(sql)]
+        return [dict(zip(present, row)) for row in conn.execute(sql, params)]
     except sqlite3.Error:
         return []
 
@@ -250,11 +254,11 @@ def main():
             batch = select_rows(conn, "revokebatchmessage", [
                 "local_id", "batch_id", "msg_unique_id", "session_name",
                 "msg_local_id", "msg_create_time",
-            ])
+            ], where=("session_name", args.target))
             single = select_rows(conn, "revokemessage", [
                 "to_user_name", "svr_id", "message_type", "revoke_time",
                 "content", "at_user_list",
-            ])
+            ], where=("to_user_name", args.target))
         except sqlite3.Error as exc:
             print(f"! 读取撤回表失败: {exc}", file=sys.stderr)
         finally:
