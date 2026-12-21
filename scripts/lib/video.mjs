@@ -1,4 +1,4 @@
-import { closeSync, openSync, readdirSync, readSync, statSync } from 'node:fs'
+import { closeSync, openSync, readFileSync, readdirSync, readSync, statSync } from 'node:fs'
 import { dirname, extname, join } from 'node:path'
 import { baseWithoutExt, extOf } from './media.mjs'
 
@@ -176,6 +176,52 @@ export function buildVideoIndexFromRows(rows) {
     posters: new Map(),
     files: [...videos.values()].map((entry) => entry.file),
     scanned: videos.size,
+    truncated: false,
+    roots: [],
+    videoPrefix: buildPrefixIndex(videos),
+    posterPrefix: new Map(),
+  }
+}
+
+/**
+ * Build a video index from the persisted `work/video_index.json` written by
+ * the native backend (`{absPath: {mtime, size, md5}}`). The file is keyed by
+ * plaintext md5, so it resolves video messages directly; posters are not in
+ * the JSON and are found beside the mp4 by `findVideoPoster`'s fallback.
+ * Missing files are skipped (the backend's load_video_index does the same).
+ * Returns null when the file is absent or unreadable so callers can fall back
+ * to walking the video roots.
+ */
+export function buildVideoIndexFromCache(cachePath) {
+  let data
+  try {
+    data = JSON.parse(readFileSync(cachePath, 'utf8'))
+  } catch {
+    return null
+  }
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return null
+  const videos = new Map()
+  const files = []
+  for (const [file, entry] of Object.entries(data)) {
+    const md5 = String(entry?.md5 || '').toLowerCase()
+    if (!md5 || !file) continue
+    let size = Number(entry?.size) || 0
+    try {
+      const stat = statSync(file)
+      if (!stat.isFile()) continue
+      if (!size) size = stat.size
+    } catch {
+      continue
+    }
+    const rank = md5.endsWith('_raw') ? 1 : 0
+    videos.set(md5, { file, size, rank })
+    files.push(file)
+  }
+  return {
+    videos,
+    posters: new Map(),
+    files,
+    scanned: files.length,
     truncated: false,
     roots: [],
     videoPrefix: buildPrefixIndex(videos),

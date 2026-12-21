@@ -146,7 +146,7 @@ function quoteShellArg(arg) {
 // weflow-cli ships mutating commands (send/forward/fav/config/...). This skill
 // is read-only by contract, so `runWeFlow` refuses anything outside this list.
 // Adding a command here is a deliberate scope change, not a convenience.
-const READ_ONLY_COMMANDS = new Set(['check', 'sessions', 'contacts', 'media', 'export'])
+const READ_ONLY_COMMANDS = new Set(['check', 'sessions', 'contacts', 'media', 'export', 'info'])
 const READ_ONLY_FLAGS = new Set(['--version', '-v', '--help', '-h'])
 const READ_ONLY_EXPORT_FORMATS = new Set(['json', 'md'])
 
@@ -167,13 +167,13 @@ export function assertReadOnlyWeFlowArgs(args) {
     if (READ_ONLY_FLAGS.has(first)) return
     throw new ExportError(`拒绝执行 weflow-cli 参数: ${first}（只读约束）`, {
       code: 'WEFLOW_READ_ONLY_VIOLATION',
-      hints: ['本 skill 只允许 check/sessions/contacts/media/export'],
+      hints: ['本 skill 只允许 check/sessions/contacts/media/export/info'],
     })
   }
   if (!READ_ONLY_COMMANDS.has(first)) {
     throw new ExportError(`拒绝执行 weflow-cli 命令: ${first}（只读约束）`, {
       code: 'WEFLOW_READ_ONLY_VIOLATION',
-      hints: ['本 skill 不写入、不转发、不增删改聊天内容；只允许 check/sessions/contacts/media/export'],
+      hints: ['本 skill 不写入、不转发、不增删改聊天内容；只允许 check/sessions/contacts/media/export/info'],
     })
   }
   if (first === 'export') {
@@ -297,6 +297,31 @@ export function listSessions(ctx, limit = 1000) {
 export function listContacts(ctx, limit = 5000) {
   const data = runJson(ctx, ['contacts', '--json', '--limit', String(limit)])
   return Array.isArray(data.contacts) ? data.contacts : []
+}
+
+/**
+ * Native-only combined query: version + check + sessions (+ contacts) in one
+ * process. Each native command pays ~0.4 s of Python startup, so an export
+ * that spawned --version, check, sessions and contacts separately spent
+ * ~1.8 s before touching any message. Returns null when the backend predates
+ * `info` (the caller falls back to the individual commands).
+ */
+export function getNativeInfo(ctx, options = {}) {
+  const args = [
+    'info', '--json',
+    '--sessions-limit', String(options.sessionsLimit ?? 1000),
+    '--contacts-limit', String(options.contactsLimit ?? 5000),
+  ]
+  if (options.withContacts) args.push('--with-contacts')
+  try {
+    const res = runWeFlow(ctx, args, { timeoutMs: 120_000, allowNonZero: true })
+    if (res.status !== 0) return null
+    const data = parseJsonOutput(res.stdout)
+    if (!data || data.success === false || !data.check || !Array.isArray(data.sessions)) return null
+    return data
+  } catch {
+    return null
+  }
 }
 
 export function listVideoMedia(ctx, limit = 5000) {

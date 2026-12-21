@@ -21,9 +21,13 @@ export function readWeFlowConfig(pathOverride) {
       dbPath: typeof data.dbPath === 'string' ? expandHome(data.dbPath) : '',
       dbPath3x: typeof data.dbPath3x === 'string' ? expandHome(data.dbPath3x) : '',
       wxid: typeof data.wxid === 'string' ? data.wxid : '',
+      // The 4.2 config also carries the decrypted work dir; exposing the path
+      // (never key material) lets the JS side reuse work/video_index.json
+      // instead of walking msg/video again.
+      workDir: typeof data.workDir === 'string' ? expandHome(data.workDir) : '',
     }
   } catch {
-    return { path, exists: false, ntDbPath: '', dbPath: '', dbPath3x: '', wxid: '' }
+    return { path, exists: false, ntDbPath: '', dbPath: '', dbPath3x: '', wxid: '', workDir: '' }
   }
 }
 

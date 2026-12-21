@@ -36,3 +36,8 @@ test('parseArgv supports --flag=false', () => {
   assert.equal(opts.html, false)
   assert.equal(opts.json, true)
 })
+
+test('parseArgv accepts --summary and --no-summary', () => {
+  assert.equal(parseArgv(['--summary']).opts.summary, true)
+  assert.equal(parseArgv(['--no-summary']).opts.summary, false)
+})

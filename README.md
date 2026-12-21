@@ -35,7 +35,9 @@
 - 合并转发：展开内层文字/文件名/发送者/时间（HTML `<details>`、Markdown 引用块）
 - 转账/红包/位置/名片：结构化金额、标题、经纬度、名片账号；HTML 卡片/地图链接、Markdown 链接
 - 4.2 离线 key 缓存：`setup` 把逐库 raw key 保存到 `<baseDir>/keys.json`，后续可复用；`clean --purge-keys` 删除
-- 默认自动新鲜度检查：源库/DB-WAL/key 变化时自动重建 `work/`；`--no-refresh` 可跳过，`--refresh` 强制
+- 默认自动新鲜度检查：源库主 `.db` 文件（不含 WAL/SHM）的 mtime+size 与 `keys.json` 变化时才重建 `work/`；stamp 后 600 s 内仅 mtime 变化（WAL checkpoint）不触发重建；`--no-refresh` 可跳过，`--refresh` 强制（只重建 `work/`，不强制重建文件/视频索引，它们有 600 s TTL）
+- 轻量档 `--summary`：只导出文本承载类型（text/file/link/转发/引用/转账等），跳过媒体解密与映射，适合先拿文字做总结
+- 4.2 快路径：`--check` / `--list` / `--list-contacts` / `--dry-run` 走单次原生 `info` 调用（本机 ≈1 s）；`search` 走 FTS 影子表 + 定向补扫（整命令 ≈5.5 s，旧全库扫描 ≈9 分钟）
 - 联系人 / 群成员 / 头像：`contacts --output <目录>` 生成 `contacts.json`、`groups.json`、`avatars/`
 - 跨会话按人 / 全局时间线：`person --sender "张三"`、`timeline`；`--incremental` 基于 `state.json` 追加
 - 按会话增量：普通 `--target/--group/--person` 加 `--incremental`，只追加新消息；媒体按 sha256 去重，`check-incremental` 可复验
@@ -190,6 +192,9 @@ node scripts/wechat42-export.mjs check-incremental --output "D:\\wechat-exports\
 # 默认会自动检查源库是否更新；强制/跳过分别用：
 node scripts/wechat42-export.mjs --refresh --target "项目群" --days 1
 node scripts/wechat42-export.mjs --no-refresh --target "项目群" --days 1
+
+# 只要文字做总结：轻量档（跳过图片/视频/语音/表情解密与映射）
+node scripts/wechat42-export.mjs --target "贾才俊" --date 2026-12-21 --summary --output "D:\\wechat-exports\\贾才俊-1221"
 
 # 脱敏 + 加密 + 保留期（密码从环境变量读）
 WECHAT_EXPORT_PASSWORD='***' node scripts/wechat42-export.mjs --target "项目群" \
@@ -442,7 +447,7 @@ node scripts/wechat41-export.mjs audit --output "<导出目录>" --deep
 - 外部 `weflow-cli`：有图片/文件的日期 ≤31 天逐日抽取；更多则一次全量抽取并告警；
 - 只要文字/视频：完全不碰 Python 媒体链路。
 
-原生 `--media` 里图片解密只扫描导出消息所在月份的 `msg/attach/<top>/<YYYY-MM>/Img`（转发聊天记录里的图片回退到全月扫描）；视频索引默认读 `work/video_index.json` 缓存，超过 `WEFLOW_NATIVE_VIDEO_INDEX_TTL` 秒（默认 600）或带 `--refresh` 才重建。
+原生 `--media` 里图片解密只扫描导出消息所在月份的 `msg/attach/<top>/<YYYY-MM>/Img`（转发聊天记录里的图片回退到全月扫描）；视频索引默认读 `work/video_index.json` 缓存，超过 `WEFLOW_NATIVE_VIDEO_INDEX_TTL` 秒（默认 600）或显式刷新（`WEFLOW_NATIVE_REFRESH_VIDEO_INDEX=1` / `--refresh-video-index`）才重建；`--refresh` 只重建 `work/`，不强制重建文件/视频索引（文件索引另有 `WEFLOW_NATIVE_REFRESH_FILE_INDEX=1`）。
 
 视频单独处理：微信把视频存成 `msg/video/YYYY-MM/<md5>.mp4`（自发视频可能是 `<md5>_raw.mp4`）。skill 从消息 XML 的 `md5/rawmd5` 匹配文件并复制；不做猜测，找不到就写 `missing` 原因。
 
@@ -509,7 +514,7 @@ scripts/
   wechat-decrypt-image.py    # 单文件图片 .dat/V2 解密
   wechat-person-export.py    # 跨会话按人/全局时间线/增量
   wechat-incremental-check.mjs # 增量状态/计数/媒体去重校验
-  lib/freshness.mjs            # 源库/DB-WAL/key 新鲜度指纹
+  lib/freshness.mjs            # 源库主 .db / key 新鲜度指纹（不含 WAL）
   wechat-decrypt-output.mjs   # 解密 .wxenc 加密包
   wechat-retention-clean.mjs  # 按 manifest.retention 清理到期导出
   check.mjs                  # 环境体检入口
@@ -519,7 +524,7 @@ scripts/
   wechat42-sandbox.py        # 4.2 解密 + 可选重加密 sandbox
   wechat42-media-map.py      # 4.2 媒体映射（回退/补充）
   wechat42-bridge.py         # 4.2 单会话直接导出（调试/最小验证）
-  wechat42-search.py         # 4.2 关键词搜索
+  wechat42-search.py         # 4.2 关键词搜索（FTS 索引 + 定向补扫；--full 回退全库扫描）
   wechat41-voice-map.py      # 4.1 legacy 语音映射
   wechat-sticker-map.py      # 表情包媒体映射（4.1/4.2）
   wechat-sticker-seed.py     # 表情包解密种子探测

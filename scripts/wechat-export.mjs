@@ -34,6 +34,7 @@ import {
   describeWeFlow,
   exportAssets,
   exportJson,
+  getNativeInfo,
   getVersion,
   isNativeWeflow,
   listContacts,
@@ -54,6 +55,7 @@ import {
 import { buildContactMap, isMediaMessage } from './lib/parse.mjs'
 import {
   buildVideoIndex,
+  buildVideoIndexFromCache,
   buildVideoIndexFromRows,
   parseVideoMd5Candidates,
 } from './lib/video.mjs'
@@ -83,13 +85,20 @@ import {
   writeText,
 } from './lib/media.mjs'
 
-const SKILL_VERSION = '1.14.0'
+const SKILL_VERSION = '1.15.0'
 
 const ALL_TYPES = [
   'text', 'image', 'file', 'video', 'voice', 'emoji',
   'location', 'link', 'miniprogram', 'history', 'transfer', 'redpacket',
   'card', 'call', 'system', 'quote', 'other',
 ]
+
+// `--summary`: text-bearing message kinds only (file/link/forward/quote/...),
+// no image/video/voice/emoji extraction. It is the lightweight default for
+// "summarize this conversation": media initialization (image decode, video
+// index, voice/emoji assets) is skipped entirely.
+const DEFAULT_TYPES = 'text,image,file,video,voice,emoji,link,miniprogram,history,quote,transfer,redpacket,location,card,call'
+const SUMMARY_TYPES = 'text,file,link,miniprogram,history,quote,transfer,redpacket,location,card,call,system,other'
 
 const TYPE_ALIASES = {
   text: 'text', txt: 'text', 文字: 'text', 文本: 'text',
@@ -113,9 +122,7 @@ const TYPE_ALIASES = {
 }
 
 function parseTypes(value) {
-  const text = String(
-    value ?? 'text,image,file,video,voice,emoji,link,miniprogram,history,quote,transfer,redpacket,location,card,call',
-  ).trim()
+  const text = String(value ?? DEFAULT_TYPES).trim()
   if (!text) throw new UsageError('--types 不能为空', { code: 'INVALID_TYPES' })
   const selected = new Set()
   for (const raw of text.split(/[\s,，、]+/).filter(Boolean)) {
@@ -189,6 +196,8 @@ function printUsage() {
 类型:
   --types <列表>              text,image,file,video,voice,emoji,link,miniprogram,history,quote,transfer,redpacket,location,card,...,all
                               默认 text,image,file,video,voice,emoji,link,miniprogram,history,quote,transfer,redpacket,location,card,call
+  --summary                   轻量档：只导出有文字的消息（文字/文件/链接/转发/引用/转账/红包/位置/名片/通话/系统/其他），
+                              不抽取图片/视频/语音/表情；未显式给 --types 或 --media-strategy 时生效
 
 媒体:
   --media-strategy <策略>     auto | day | full | none（默认 auto）
@@ -307,17 +316,35 @@ function pythonReady(check) {
   return true
 }
 
+/**
+ * Prefer the native backend's persisted `work/video_index.json` (md5 -> mp4,
+ * maintained incrementally by export --media) over walking msg/video again.
+ * Falls back to the walk when the cache is absent or empty.
+ */
+function videoIndexWithCache(config, videoRoots) {
+  // Native-only setups (4.2 default) have no sandbox `config.json` to read
+  // `workDir` from; the wrapper exports it as WEFLOW_NATIVE_WORK instead.
+  const workDir = config?.workDir || process.env.WEFLOW_NATIVE_WORK || ''
+  const cachePath = workDir ? join(workDir, 'video_index.json') : ''
+  if (cachePath) {
+    const cached = buildVideoIndexFromCache(cachePath)
+    if (cached && cached.files.length) return cached
+  }
+  return buildVideoIndex(videoRoots)
+}
+
 async function runCheck(opts) {
   const ctx = resolveWeFlow(opts.weflow)
-  const version = getVersion(ctx)
-  const check = checkEnvironment(ctx)
+  const nativeInfo = isNativeWeflow(ctx) ? getNativeInfo(ctx, { sessionsLimit: 0 }) : null
+  const version = nativeInfo?.version || getVersion(ctx)
+  const check = nativeInfo?.check || checkEnvironment(ctx)
   const config = readWeFlowConfig(opts.weflowConfig)
   const roots = deriveWeChatRoots(config, {
     explicitRoots: opts.videoRoot || [],
     checkDataDirs: check?.wechatClient?.dataDirs || [],
   })
   const videoRoots = findVideoRoots(roots)
-  const videoIndex = buildVideoIndex(videoRoots)
+  const videoIndex = videoIndexWithCache(config, videoRoots)
   const python = check?.runtime?.python
   const required = check?.dependencies?.required || null
   const missingDeps = required
@@ -602,14 +629,27 @@ function resolveTargets(opts, pool, warnings) {
 
 async function runList(opts) {
   const ctx = resolveWeFlow(opts.weflow)
-  checkReadiness(checkEnvironment(ctx))
-  const sessions = listSessions(ctx, 1000)
+  let sessions = null
   let contacts = []
-  if (opts.listContacts) {
-    try {
-      contacts = listContacts(ctx, 5000)
-    } catch (error) {
-      log(`（联系人列表读取失败，只显示最近会话：${error.message}）`)
+  // Native backend: one `info` process returns check + sessions (+ contacts)
+  // instead of spawning check, sessions and contacts separately (~0.4 s each).
+  const nativeInfo = isNativeWeflow(ctx)
+    ? getNativeInfo(ctx, { sessionsLimit: 1000, withContacts: Boolean(opts.listContacts) })
+    : null
+  if (nativeInfo) {
+    checkReadiness(nativeInfo.check)
+    sessions = nativeInfo.sessions
+    if (opts.listContacts) contacts = Array.isArray(nativeInfo.contacts) ? nativeInfo.contacts : []
+  }
+  if (!sessions) {
+    checkReadiness(checkEnvironment(ctx))
+    sessions = listSessions(ctx, 1000)
+    if (opts.listContacts) {
+      try {
+        contacts = listContacts(ctx, 5000)
+      } catch (error) {
+        log(`（联系人列表读取失败，只显示最近会话：${error.message}）`)
+      }
     }
   }
   let pool = buildTargetPool(sessions, contacts, { ...opts, target: opts.target || [] })
@@ -906,10 +946,10 @@ async function extractMediaForTarget({ ctx, target, rawDir, rawMessages, time, o
   return { performed: true, runs: runs.length, completed, failed, error, strategyUsed }
 }
 
-async function readVideoIndex({ ctx, opts, check, warnings, videoRequested, wechatRoots }) {
+async function readVideoIndex({ ctx, opts, check, config, warnings, videoRequested, wechatRoots }) {
   if (!videoRequested || opts.videoScan === false) return { index: null, roots: [] }
   const videoRoots = findVideoRoots(wechatRoots)
-  let index = buildVideoIndex(videoRoots)
+  let index = videoIndexWithCache(config, videoRoots)
   if (!index.files.length) {
     try {
       const rows = listVideoMedia(ctx, 5000)
@@ -1125,8 +1165,22 @@ async function runExport(opts) {
   }
 
   const ctx = resolveWeFlow(opts.weflow)
-  const weflowVersion = getVersion(ctx)
-  const check = checkEnvironment(ctx)
+  let weflowVersion = null
+  let check = null
+  let sessions = null
+  let contacts = []
+  const nativeInfo = isNativeWeflow(ctx)
+    ? getNativeInfo(ctx, { sessionsLimit: 1000, withContacts: true })
+    : null
+  if (nativeInfo) {
+    weflowVersion = nativeInfo.version || null
+    check = nativeInfo.check
+    sessions = nativeInfo.sessions
+    contacts = Array.isArray(nativeInfo.contacts) ? nativeInfo.contacts : []
+  } else {
+    weflowVersion = getVersion(ctx)
+    check = checkEnvironment(ctx)
+  }
   checkReadiness(check)
 
   const pyReady = pythonReady(check)
@@ -1151,12 +1205,13 @@ async function runExport(opts) {
     warnings.push('微信客户端未运行；读取的是本地已有数据库，可能不是最新消息')
   }
 
-  const sessions = listSessions(ctx, 1000)
-  let contacts = []
-  try {
-    contacts = listContacts(ctx, 5000)
-  } catch (error) {
-    warnings.push(`联系人列表读取失败，群成员可能只显示 wxid：${error.message}`)
+  if (!sessions) {
+    sessions = listSessions(ctx, 1000)
+    try {
+      contacts = listContacts(ctx, 5000)
+    } catch (error) {
+      warnings.push(`联系人列表读取失败，群成员可能只显示 wxid：${error.message}`)
+    }
   }
   const contactMap = buildContactMap(contacts)
   let mediaMap = null
@@ -1253,6 +1308,7 @@ async function runExport(opts) {
     ctx,
     opts,
     check,
+    config,
     warnings,
     videoRequested,
     wechatRoots,
@@ -1625,7 +1681,15 @@ async function main() {
     opts.maxHtmlMessages = numberOption(opts, 'maxHtmlMessages', 50_000, 0, 1_000_000)
     opts.timeoutMinutes = numberOption(opts, 'timeoutMinutes', 30, 1, 240)
     opts.retentionDays = numberOption(opts, 'retentionDays', undefined, 1, 3650)
-    opts.mediaStrategy = String(opts.mediaStrategy || 'auto').toLowerCase()
+    const rawMediaStrategy = opts.mediaStrategy
+    opts.mediaStrategy = String(rawMediaStrategy || 'auto').toLowerCase()
+    // `--summary`: lightweight tier. Unless the caller chose types or a media
+    // strategy explicitly, keep only text-bearing message kinds and turn media
+    // extraction off (no image/video/voice/emoji initialization).
+    if (opts.summary && opts.types === undefined && rawMediaStrategy === undefined && opts.media !== false) {
+      opts.types = SUMMARY_TYPES
+      opts.mediaStrategy = 'none'
+    }
     if (!['auto', 'day', 'full', 'none'].includes(opts.mediaStrategy)) {
       throw new UsageError('--media-strategy 只支持 auto | day | full | none', { code: 'INVALID_MEDIA_STRATEGY' })
     }

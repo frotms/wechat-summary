@@ -443,3 +443,31 @@ test('--redact writes redaction metadata', () => {
     ws.cleanup()
   }
 })
+
+test('--summary exports text-bearing kinds without media extraction', () => {
+  const ws = makeWorkspace()
+  const output = join(ws.root, 'out-summary')
+  try {
+    const res = run(ws, [
+      ...baseArgs(ws, output),
+      '--target', '项目群',
+      '--from', '2026-01-05', '--to', '2026-01-06',
+      '--summary',
+    ])
+    assert.equal(res.status, 0, res.stderr)
+    assert.ok(res.json, res.stdout)
+    const bundleDir = join(output, res.json.bundles[0].dir)
+    const records = readJsonl(join(bundleDir, 'messages.jsonl'))
+    const types = records.map((record) => record.type).sort()
+    // text + file names + link-style appmsg; no image/video/voice/emoji records
+    assert.deepEqual(types, ['file', 'text', 'text'])
+    assert.ok(records.every((record) => record.media.image === undefined))
+    assert.ok(records.every((record) => record.media.video === undefined))
+    const manifest = JSON.parse(readFileSync(join(bundleDir, 'manifest.json'), 'utf8'))
+    assert.equal(manifest.query.types.includes('image'), false)
+    assert.equal(manifest.query.types.includes('video'), false)
+    assert.equal(manifest.query.types.includes('file'), true)
+  } finally {
+    ws.cleanup()
+  }
+})

@@ -4,6 +4,7 @@ import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   buildVideoIndex,
+  buildVideoIndexFromCache,
   findVideoPoster,
   resolveVideo,
   verifyVideoFile,
@@ -41,6 +42,30 @@ test('_raw videos are found and normal mp4 is preferred', () => {
     const rawHit = resolveVideo([rawOnly], rawIndex)
     assert.ok(rawHit)
     assert.ok(rawHit.file.endsWith(`${rawOnly}_raw.mp4`))
+  } finally {
+    ws.cleanup()
+  }
+})
+
+test('buildVideoIndexFromCache reuses work/video_index.json and skips missing files', () => {
+  const ws = makeWorkspace()
+  try {
+    const mp4 = join(ws.videoRoot, '2026-01', `${VIDEO_MD5}.mp4`)
+    const cachePath = join(ws.root, 'video_index.json')
+    writeFileSync(cachePath, JSON.stringify({
+      [mp4]: { mtime: 1, size: 16, md5: VIDEO_MD5 },
+      [join(ws.root, 'gone.mp4')]: { mtime: 1, size: 16, md5: 'f'.repeat(32) },
+    }), 'utf8')
+    const index = buildVideoIndexFromCache(cachePath)
+    assert.ok(index)
+    assert.equal(index.files.length, 1)
+    const hit = resolveVideo([VIDEO_MD5], index)
+    assert.ok(hit)
+    assert.equal(hit.file, mp4)
+    // Posters are not in the cache JSON; the beside-mp4 fallback still finds them.
+    assert.ok(findVideoPoster([VIDEO_MD5], hit.file, index))
+    // Missing or unreadable cache -> null so callers fall back to walking roots.
+    assert.equal(buildVideoIndexFromCache(join(ws.root, 'absent.json')), null)
   } finally {
     ws.cleanup()
   }

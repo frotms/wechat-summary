@@ -10,6 +10,57 @@ import { join, relative, resolve } from 'node:path'
 
 export const STAMP_SCHEMA = 'wechat-export-source-stamp/v1'
 export const STAMP_NAME = '.source-stamp.json'
+/**
+ * While WeChat is running it checkpoints its WAL into the main `.db` files
+ * every minute or two; the file size usually stays the same and only the
+ * mtime moves. Rebuilding `work/` on every such touch is wasted work, so a
+ * short grace window after a refresh tolerates mtime-only changes. Size
+ * changes, new/removed databases and key-cache changes are never tolerated.
+ */
+export const DEFAULT_REFRESH_TTL_SECONDS = 600
+
+function refreshTtlMs() {
+  const raw = process.env.WECHAT_EXPORT_REFRESH_TTL_SECONDS
+  if (raw !== undefined && String(raw).trim() !== '') {
+    const value = Number(raw)
+    if (Number.isFinite(value) && value >= 0) return value * 1000
+  }
+  return DEFAULT_REFRESH_TTL_SECONDS * 1000
+}
+
+function parseFingerprint(text) {
+  try {
+    const value = JSON.parse(text)
+    return value && Array.isArray(value.files) ? value : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * True when the only difference between two fingerprints is mtime (same
+ * database set, same sizes, same key cache). Also requires the stamp to be
+ * recent, so a genuine checkpoint eventually triggers one rebuild per TTL.
+ */
+function onlyMtimeChangedWithinTtl(stamp, currentText) {
+  const ttl = refreshTtlMs()
+  if (!(ttl > 0)) return false
+  const updated = Date.parse(stamp.updatedAt || '')
+  if (!Number.isFinite(updated)) return false
+  const age = Date.now() - updated
+  if (age < 0 || age >= ttl) return false
+  const before = parseFingerprint(stamp.fingerprint)
+  const after = parseFingerprint(currentText)
+  if (!before || !after) return false
+  if (JSON.stringify(before.keys) !== JSON.stringify(after.keys)) return false
+  if (before.files.length !== after.files.length) return false
+  for (let i = 0; i < before.files.length; i += 1) {
+    const a = before.files[i]
+    const b = after.files[i]
+    if (a.path !== b.path || a.size !== b.size) return false
+  }
+  return true
+}
 
 function relPosix(root, abs) {
   return relative(root, abs).split(/[\\/]/).join('/')
@@ -17,8 +68,12 @@ function relPosix(root, abs) {
 
 function relevantSource(rel) {
   if (rel.includes('.db.factory/')) return false
-  if (rel.endsWith('.db-shm')) return false
   return /^(?:message|general|contact|session|media|hardlink|head_image|emoticon)\//.test(rel)
+}
+
+/** Millisecond mtimes fit exactly in a double; no rounding needed. */
+function sourceMtime(ms) {
+  return Math.floor(ms)
 }
 
 async function walkFiles(root) {
@@ -59,16 +114,41 @@ function walkFilesSync(root) {
   return out
 }
 
+function isSourceDb(dataRoot, abs) {
+  return /\.db$/i.test(abs) && relevantSource(relPosix(dataRoot, abs))
+}
+
+function buildFingerprint(rows, keys) {
+  rows.sort((a, b) => a.path.localeCompare(b.path))
+  return JSON.stringify({ schema: STAMP_SCHEMA, files: rows, keys })
+}
+
+function keysStatSync(keysFile) {
+  if (!keysFile) return { path: '', size: 0, mtimeMs: 0 }
+  try {
+    const stat = statSync(keysFile)
+    return { path: resolve(keysFile), size: stat.size, mtimeMs: sourceMtime(stat.mtimeMs) }
+  } catch {
+    // A missing cache is normal on the first run.
+    return { path: '', size: 0, mtimeMs: 0 }
+  }
+}
+
 /**
- * Signature of the source databases. Include WAL/SHM because a message can
- * land there before SQLite checkpoints the main .db file.
+ * Signature of the source databases that decryption actually reads.
+ *
+ * Only the main `.db` files matter: `decrypt_database` reads the main file
+ * page by page and never replays `-wal`/`-shm`. While WeChat is running it
+ * touches the 4 MB `-wal` files on every message; an earlier version included
+ * `-wal`/`-shm` mtimes here and that made almost every command look "changed"
+ * and rebuild `work/`. A WAL checkpoint rewrites the main `.db`, which is the
+ * change this fingerprint tracks.
  */
 export async function sourceFingerprint(accountRoot, keysFile = '') {
   const dataRoot = join(resolve(accountRoot), 'db_storage')
   const rows = []
   for (const abs of await walkFiles(dataRoot)) {
-    if (!/\.(?:db|db-wal|db-shm)$/i.test(abs)) continue
-    if (!relevantSource(relPosix(dataRoot, abs))) continue
+    if (!isSourceDb(dataRoot, abs)) continue
     let stat
     try {
       stat = await fs.stat(abs)
@@ -78,28 +158,26 @@ export async function sourceFingerprint(accountRoot, keysFile = '') {
     rows.push({
       path: relPosix(dataRoot, abs),
       size: stat.size,
-      mtimeMs: Math.round(stat.mtimeMs),
+      mtimeMs: sourceMtime(stat.mtimeMs),
     })
   }
-  rows.sort((a, b) => a.path.localeCompare(b.path))
   let keys = { path: '', size: 0, mtimeMs: 0 }
   if (keysFile) {
     try {
       const stat = await fs.stat(keysFile)
-      keys = { path: resolve(keysFile), size: stat.size, mtimeMs: Math.round(stat.mtimeMs) }
+      keys = { path: resolve(keysFile), size: stat.size, mtimeMs: sourceMtime(stat.mtimeMs) }
     } catch {
       // A missing cache is normal on the first run.
     }
   }
-  return JSON.stringify({ schema: STAMP_SCHEMA, files: rows, keys })
+  return buildFingerprint(rows, keys)
 }
 
 export function sourceFingerprintSync(accountRoot, keysFile = '') {
   const dataRoot = join(resolve(accountRoot), 'db_storage')
   const rows = []
   for (const abs of walkFilesSync(dataRoot)) {
-    if (!/\.(?:db|db-wal|db-shm)$/i.test(abs)) continue
-    if (!relevantSource(relPosix(dataRoot, abs))) continue
+    if (!isSourceDb(dataRoot, abs)) continue
     let stat
     try {
       stat = statSync(abs)
@@ -109,20 +187,10 @@ export function sourceFingerprintSync(accountRoot, keysFile = '') {
     rows.push({
       path: relPosix(dataRoot, abs),
       size: stat.size,
-      mtimeMs: Math.round(stat.mtimeMs),
+      mtimeMs: sourceMtime(stat.mtimeMs),
     })
   }
-  rows.sort((a, b) => a.path.localeCompare(b.path))
-  let keys = { path: '', size: 0, mtimeMs: 0 }
-  if (keysFile) {
-    try {
-      const stat = statSync(keysFile)
-      keys = { path: resolve(keysFile), size: stat.size, mtimeMs: Math.round(stat.mtimeMs) }
-    } catch {
-      // A missing cache is normal on the first run.
-    }
-  }
-  return JSON.stringify({ schema: STAMP_SCHEMA, files: rows, keys })
+  return buildFingerprint(rows, keysStatSync(keysFile))
 }
 
 export function stampPath(baseDir) {
@@ -173,12 +241,14 @@ export async function workIsFresh(config) {
   const stamp = await readStamp(config.baseDir)
   if (!stamp || resolve(stamp.accountRoot || '') !== resolve(config.accountRoot)) return false
   const current = await sourceFingerprint(config.accountRoot, join(config.baseDir, 'keys.json'))
-  return stamp.fingerprint === current
+  if (stamp.fingerprint === current) return true
+  return onlyMtimeChangedWithinTtl(stamp, current)
 }
 
 export function workIsFreshSync(config) {
   const stamp = readStampSync(config.baseDir)
   if (!stamp || resolve(stamp.accountRoot || '') !== resolve(config.accountRoot)) return false
   const current = sourceFingerprintSync(config.accountRoot, join(config.baseDir, 'keys.json'))
-  return stamp.fingerprint === current
+  if (stamp.fingerprint === current) return true
+  return onlyMtimeChangedWithinTtl(stamp, current)
 }

@@ -1,6 +1,6 @@
 # 当前状态与待办
 
-> 版本：1.14.0（2026-11-27）
+> 版本：1.15.0（2026-12-21）
 > 分支：仅 `main`（feat 已于 2026-11-20 收口并删除；旧 main 见 tag `archive-main-python-4.1-2026-11-18`）
 > 验证环境：Windows 10 + 微信桌面版 4.2.0.13
 > 详细设计见 `DESIGN.md`；按优先级排列的待办见 `TODO.md`；已记录但暂不实现的需求见 `BACKLOG.md`。
@@ -29,7 +29,8 @@
 | 4.2 后端 | ✅ | 内置 vendor（wechat-exporter MIT）+ sandbox；默认 `native-backend.py` 读取 `work/`，4.2 导出不再依赖 `weflow-cli`（`--legacy-weflow` 可回退） |
 | 4.2 key 缓存 | ✅ | `setup` 保存 `<baseDir>/keys.json`；后续优先缓存，无需微信进程；`clean --purge-keys` 删除 |
 | native 媒体 | ✅ | V2 视频解码 + 封面复制；types 含 image/file 时跳过冗余 media-map；`--with-media-map` 可强制 |
-| native 缓存 | ✅ | 文件索引 TTL 600s + `--refresh` 强制刷新；视频索引可刷新；表情 seed 样本校验/重探 |
+| native 缓存 | ✅ | 文件索引 TTL 600s（`WEFLOW_NATIVE_REFRESH_FILE_INDEX=1` 强制）；视频索引可刷新；`--refresh` 只重建 `work/`，不再强制重建索引；表情 seed 样本校验/重探 |
+| 刷新与快路径 | ✅ | `work/` 新鲜度只看主 `.db` + `keys.json`（不含 WAL/SHM），mtime-only 变化有 600 s 容忍；`--list/--list-contacts/--check/--dry-run` 单次 `info` 调用（≈1 s）；`--summary` 轻量档跳过媒体；`search` FTS 影子表 + 补扫（整命令 ≈5.5 s，旧 ≈9 min） |
 | 联系人/群/头像 | ✅ | `contacts` → `contacts.json` / `groups.json` / `avatars/`；真实数据 10309/602/3020 |
 | 公众号正文 | ✅ 可选 | `--fetch-articles`，仅 `mp.weixin.qq.com`，默认关闭；真实 canary 已抓到 Qwen4 正文 |
 | 表情 CDN | ✅ 可选 | `--download-stickers`，Tencent 白名单，默认关闭；合成测试通过 |

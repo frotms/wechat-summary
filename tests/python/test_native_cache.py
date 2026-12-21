@@ -146,6 +146,45 @@ class NativeCacheTest(unittest.TestCase):
                 native.prepare_video_index(store, args)
             self.assertEqual((store.refreshed, store.loaded), (1, 0))
 
+    def test_file_index_skips_media_dirs_and_ignored_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "work"
+            work.mkdir()
+            account = root / "account"
+            month = account / "msg" / "file" / "2026-01"
+            month.mkdir(parents=True)
+            (month / "a.pdf").write_text("a", encoding="utf-8")
+            (month / "b.tmp").write_text("tmp", encoding="utf-8")
+            (month / "c.dat").write_bytes(b"dat")
+            # Attach tree: docs live under Rec/<hash>/F/<n>/; Img/image dirs are skipped
+            rec = account / "msg" / "attach" / "ab" / "2026-01" / "Rec" / "hash1" / "F" / "1"
+            rec.mkdir(parents=True)
+            (rec / "doc.docx").write_text("doc", encoding="utf-8")
+            (rec / "thumb.thumb").write_bytes(b"t")
+            img = account / "msg" / "attach" / "ab" / "2026-01" / "Img"
+            img.mkdir(parents=True)
+            (img / "pic.jpg").write_bytes(b"jpg")
+
+            index = native.file_index(work, account)
+            self.assertIn("a.pdf", index)
+            self.assertIn("doc.docx", index)
+            self.assertNotIn("b.tmp", index)
+            self.assertNotIn("c.dat", index)
+            self.assertNotIn("thumb.thumb", index)
+            self.assertNotIn("pic.jpg", index)
+
+            # Within TTL the cached index is reused without re-walking.
+            (month / "new.pdf").write_text("n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"WEFLOW_NATIVE_FILE_INDEX_TTL": "3600"}):
+                cached = native.file_index(work, account)
+            self.assertNotIn("new.pdf", cached)
+
+            # Once TTL expires, a directory change invalidates the signature.
+            with mock.patch.dict(os.environ, {"WEFLOW_NATIVE_FILE_INDEX_TTL": "0"}):
+                refreshed = native.file_index(work, account)
+            self.assertIn("new.pdf", refreshed)
+
     def test_stale_sticker_seed_is_redetected(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

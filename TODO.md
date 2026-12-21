@@ -36,7 +36,11 @@
 
 ## P1：可靠性/性能/测试
 
-- [x] **native 缓存失效**：`_native_file_index.json` 增加 TTL（默认 600s）和强制刷新；`--refresh` 同时刷新 file/video 索引；视频索引可显式 refresh；`_native_sticker_seed` 用样本校验，失效自动重探。
+- [x] **native 缓存失效**：`_native_file_index.json` 增加 TTL（默认 600s）和强制刷新（`WEFLOW_NATIVE_REFRESH_FILE_INDEX=1`）；视频索引可显式 refresh；`_native_sticker_seed` 用样本校验，失效自动重探。（2026-12-21 起 `--refresh` 不再强制重建 file/video 索引）
+- [x] **刷新策略**：`work/` 新鲜度指纹只认源库主 `.db` 文件 + `keys.json`（排除 WAL/SHM），避免微信在线时每次导出整库重解密；stamp 写入后 600 s 内仅 mtime 变化（WAL checkpoint）不触发重建（`WECHAT_EXPORT_REFRESH_TTL_SECONDS` 可调/关闭）。
+- [x] **查询快路径**：`native-backend.py info` 一次返回 version/check/sessions/contacts；4.2 wrapper 的 `--list/--list-contacts/--check/--dry-run` 走 passthrough。
+- [x] **轻量导出档**：`--summary`（文本承载类型 + `--media-strategy none`），跳过媒体/表情/撤回映射与 dry-run 规划。
+- [x] **搜索加速**：`wechat42-search.py` 改为 FTS 影子表（`_content` + `_aux_N`）+ 定向补扫（非索引类型、FTS 之后的新行、未入索引会话），`--full` 回退旧全库扫描。
 - [x] **文本型导出跳过媒体/表情映射**：`--types` 不含 image/file/video/voice/emoji 时，不生成 media-map/sticker-map，也不扫 sticker seed。
 - [x] **减少全媒体导出的重复映射**：types 含 image/file 时 native `--media` 已处理图片/文件/视频/封面/语音/表情，跳过 media-map；`--with-media-map` 可强制。
 - [x] **4.2 离线 key 缓存**：`setup` 保存 `<baseDir>/keys.json`；后续优先缓存，缓存失效自动回退；`clean` 默认保留，`--purge-keys` 删除。

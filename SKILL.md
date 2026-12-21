@@ -17,7 +17,9 @@ description: 导出本机微信桌面客户端的聊天记录（文字、图片�
 - 内容还原：引用消息（`quote`，HTML 引用块）、合并转发/笔记（`records`，HTML 展开列表）
 - 特殊消息：转账金额、红包、位置经纬度、名片账号进入 JSONL；HTML/Markdown 结构化展示
 - 4.2 离线 key 缓存：`setup` 成功后保存 `<baseDir>/keys.json`；后续 `setup` 优先用缓存，不需要微信重新登录/运行。缓存失效会自动回退到进程提取；`clean` 默认保留，`--purge-keys` 删除。
-- 默认自动刷新：导出/搜索/列表/联系人/person/timeline/audit 会检查源库+WAL+key 指纹；变化时自动重建 `work/`，`--no-refresh` 跳过，`--refresh` 强制。
+- 默认自动刷新：导出/搜索/列表/联系人/person/timeline/audit 会检查源库主 `.db` 文件（`message|general|contact|session|media|hardlink|head_image|emoticon/`，不含 WAL/SHM）的 mtime+size 与 `keys.json` 指纹；变化时才重建 `work/`，`--no-refresh` 跳过，`--refresh` 强制。微信在线时的 WAL 字节变化不会触发重建；stamp 写入后 600 秒内，微信 checkpoint 导致的“仅 mtime 变化”也不触发重建（size/keys/文件集变化立即触发；`WECHAT_EXPORT_REFRESH_TTL_SECONDS=0` 关闭容忍）。
+- 轻量导出档：`--summary` 等价于 `--types text,file,link,miniprogram,history,quote,transfer,redpacket,location,card,call,system,other --media-strategy none`，跳过图片/视频/语音/表情解密与媒体映射，适合先拿文字做总结。
+- 快路径：4.2 原生后端的 `--check` / `--list` / `--list-contacts` / `--dry-run` 走单次 `info` 调用（≈1 s），不触发媒体初始化；`search` 走 FTS 索引影子表 + 定向补扫（本机整命令 ≈5.5 s，旧全库扫描 ≈9 分钟）。
 - 联系人/群成员/头像：`contacts --output <目录>`
 - 跨会话按人/全局时间线：`person --sender`、`timeline`；`--incremental` 使用 `state.json`
 - 按会话增量：普通 `--target/--group/--person` 加 `--incremental`，只追加新消息；媒体按 sha256 去重；`check-incremental` 复验状态/计数/媒体
@@ -54,7 +56,7 @@ description: 导出本机微信桌面客户端的聊天记录（文字、图片�
 这不是文档承诺，运行时有三层强制：
 
 1. **weflow-cli 命令白名单**：`runWeFlow` 在启动子进程前检查参数，只允许
-   `check` / `sessions` / `contacts` / `media` / `export json|md`（以及 `--version`/`--help`）。
+   `check` / `sessions` / `contacts` / `media` / `export json|md` / `info`（以及 `--version`/`--help`）。
    `send`、`forward`、`delete`、`edit`、`revoke`、`config`、`fav`、`assistant` 等一律拒绝，退出码 4，`code: WEFLOW_READ_ONLY_VIOLATION`。
 2. **输出路径保护**：导出目录、4.2 的 `baseDir/sandbox/work/home`、表情/语音/媒体映射输出，都不能位于微信账号目录内。
    Node 端（`resolveOutputDir`、`wechat42-export.mjs`）与 Python 端（`lib/safety.py` 的 `assert_outside`）双侧检查；违反时直接失败，不降级为警告。
@@ -112,8 +114,11 @@ node scripts/wechat42-export.mjs --no-refresh --target "项目群" --days 1
 node scripts/wechat42-export.mjs --target "50055365721@chatroom" --date 2026-11-03 \
   --types text,image,file,video,voice,link,history
 
-# 关键词搜索（4.2）
+# 关键词搜索（4.2；FTS 影子表 + 定向补扫，本机整命令 ≈5.5 s，旧全库扫描 ≈9 分钟）
 node scripts/wechat42-export.mjs search --query 1684X --from 2026-08-17 --to 2026-11-17
+
+# 只要文字做总结（轻量档，跳过媒体解密与映射）
+node scripts/wechat42-export.mjs --target "贾才俊" --date 2026-12-21 --summary --output "D:\\exports\\贾才俊-1221"
 
 # 联系人/群成员/头像
 node scripts/wechat42-export.mjs contacts --output "D:\\exports\\contacts"
@@ -145,7 +150,8 @@ node scripts/wechat42-export.mjs check-updates
 node scripts/wechat42-export.mjs clean   # 删除 sandbox/明文 work/home/_stickers，保留导出结果和 keys.json
 node scripts/wechat42-export.mjs clean --purge-keys  # 同时删除离线 key 缓存
 node scripts/wechat41-export.mjs clean   # 删除 wechat41/work/_stickers/映射临时文件
-# --refresh 会重建 work，并强制刷新 native 文件索引/视频索引
+# --refresh 会重建 work/（并重写 sandbox）；不强制重建文件/视频索引（它们有各自 TTL 600s；
+# 需要强制时设 WEFLOW_NATIVE_REFRESH_FILE_INDEX=1 / WEFLOW_NATIVE_REFRESH_VIDEO_INDEX=1 或 export 的 --refresh-video-index）
 ```
 
 公众号批量：
@@ -303,7 +309,7 @@ weflow-cli check            # 看到 Python、消息库都为 ✓ 再继续
 | --- | --- | --- |
 | 目标 | “项目群”“张三”“所有群” | 跑 `--list --json`，让用户确认 |
 | 时间 | “最近 7 天”“2026-01-01 到 2026-01-31”“全部” | 默认全部时间，但要提醒可能很大 |
-| 类型 | 文字 / 图片 / 文件 / 视频 / 全部 | 默认 `text,image,file,video,voice,emoji,link,history,quote,transfer,redpacket,location,card,call` |
+| 类型 | 文字 / 图片 / 文件 / 视频 / 全部 | 默认 `text,image,file,video,voice,emoji,link,history,quote,transfer,redpacket,location,card,call`；只要文字总结用 `--summary` |
 | 输出位置 | 默认 `~/.wechat-export/<时间戳>` | 一般不用问；涉及交付时再指定 |
 
 ### 第 1 步：环境体检
@@ -329,7 +335,11 @@ node scripts/wechat42-export.mjs --list --json
 - 个人：`wxid_...` 或普通微信号
 - 公众号/系统账号：默认不列出；需要时加 `--include-official`
 
+> 4.2 原生后端下一次 `--list --json` ≈1 s（单次 `info` 调用）。同一任务里多处要查会话列表时，先落盘一次再复用：`node scripts/wechat42-export.mjs --list --json > sessions.json`。
+
 **匹配不唯一时不要自己选一个。** 把候选的 `name + id` 列给用户确认，然后用 `--target "<id>"` 精确导出。
+
+> **高效组合（多目标/总结场景）**：`--list --json > sessions.json` 一次 → 首个目标 `--types text,file --refresh`（或 `--summary --refresh`）建 `work/` → 其余目标加 `--no-refresh` 复用 → 找历史消息直接 `search --query` 或 `grep` 导出的 `messages.jsonl`，不要重复导出多个会话再人工翻。`--summary` 仍会跑完整性校验（文件消息保留 `fileName`/`text`，`media` 缺失原因记 `media-skipped`）。
 
 ### 第 3 步：确认范围（两种情况先问）
 
@@ -379,8 +389,12 @@ node scripts/wechat42-export.mjs --all-groups --days 7 --dry-run
 --types emoji         # 表情（内置表情码 + 自定义表情包）
 --types history       # 合并转发 / 笔记（展开内层文字、文件名、发送者、时间）
 --types transfer,redpacket,location,card   # 转账 / 红包 / 位置 / 名片
---types all           # 全部类型（含 link/history/article/emoji 等）
+--types all           # 全部类型（含 image/video/voice/emoji 等；媒体初始化成本最高）
+--summary             # 轻量档：只要文字/文件元信息/链接/转发/引用等，跳过媒体解密与映射
 ```
+
+> 做“总结/提取要点”时不要用 `--types all`，用 `--summary`；一次命令要导出多个会话时，先 `--refresh` 建一次 `work/`，其余目标加 `--no-refresh` 复用。
+> 需要翻找历史消息时，优先 `search`（或 `grep` 已导出的 `messages.jsonl`/`transcript.md`），不要对每个会话重复全量导出。
 
 指定输出：
 

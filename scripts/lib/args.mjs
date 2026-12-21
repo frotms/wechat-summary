@@ -7,7 +7,7 @@ const BOOLEAN = new Set([
   'allTime', 'media', 'fullImages', 'videoScan',
   'force', 'html', 'markdown', 'includeRaw',
   'keepRaw', 'pruneRaw', 'dryRun', 'allowPartial', 'incremental',
-  'fetchArticles', 'downloadStickers', 'encrypt', 'removePlaintext',
+  'fetchArticles', 'downloadStickers', 'encrypt', 'removePlaintext', 'summary',
 ])
 
 const MULTI = new Set(['target', 'group', 'person', 'videoRoot'])

@@ -514,6 +514,18 @@ revokebatchmessage(local_id, batch_id, msg_unique_id, session_name,
 
 边界：批量撤回能恢复是因为原消息行还在；如果微信已经删掉原行，或只有普通 `revokemsg` 提示，就不能恢复。撤回前已经导出过的快照不受影响。
 
+### 6.9 关键词搜索（4.2 快路径）
+
+`wechat42-search.py` 不再对全部 `Msg_*` 表示做 `LIKE` 扫描，而是：
+
+1. **FTS 索引**：读 `work/message/message_fts.db` 中的 `message_fts_v4_0..n`，但实际查询走它的**影子表**而不是 FTS5 虚表——`message_fts_v4_N_content`（`c0..c6` 依次是 `acontent, message_local_id, sort_seq, local_type, session_id, sender_id, create_time`）做 `c0 LIKE ... ESCAPE '\'`，`message_fts_v4_aux_N`（普通 B-tree，主键 `(session_id, message_local_id, sort_seq)`）做 `group by session_id` 取每个会话的 `max(message_local_id)`。影子表布局不符时回退到虚表本身。`session_id` 经 `name2id(username)` 的 rowid 还原为会话 `username`；时间段用 `create_time` 过滤。
+2. **定向补扫**：只补 FTS 覆盖不到的来源——非索引基础类型（不在 `1,49,48,42` 的行，含系统/引用/转账/位置等）、`local_id` 大于该会话 FTS 最大 `local_id` 的新行、以及只有 `Msg_*` 表而没有任何 FTS 行的会话；跳过纯媒体/系统基础类型（`3,34,43,47`）。补扫上限 `MAX_SUPPLEMENT_ROWS = 2_000_000`。
+3. **会话名命中**：联系人/群名匹配单独列出（`source` 字段区分 `fts` / `supplement` / `session`）。
+4. 结果按 `(time, username, local_id)` 排序，会话名命中附后；`stats` 含 `fts_hits` / `supplement_hits` / `supplement_rows` / `elapsedSeconds`。
+5. `--full` 保留旧的 ChatStore 全库扫描（对照/兜底）；`--no-supplement` 只查 FTS。
+
+本机实测：关键词 `白韦星`，6 条命中（4 个 FTS shard 合计：2 + 0 + 0 + 4）；影子表 FTS 阶段 ≈1.1 s，补扫 565 表 / 54k 行 ≈2.5–3 s，整脚本 ≈3.5–5 s（旧全库扫描 ≈9 分钟）。`work/message/message_fts.db` 不存在或为空（索引尚未建）时 `covered` 为空，自动退化为全表补扫：结果仍完整，只是更慢。
+
 ## 7. 安全与隐私
 
 | 边界 | 实现 |
@@ -570,10 +582,19 @@ revokebatchmessage(local_id, batch_id, msg_unique_id, session_name,
 ## 9. 性能
 
 - `export json` 一次读完整时间范围；大范围建议用 `--days` 收窄。
+- **work/ 新鲜度只看源库主 `.db`**：`lib/freshness.mjs` 的指纹只列 `message|general|contact|session|media|hardlink|head_image|emoticon/` 下的主 `.db` 文件（mtime+size）与 `keys.json`，**不含 `-wal`/`-shm`**。微信在线时 WAL 持续写入，旧实现把 WAL 字节变化当“库变了”，几乎每次导出都触发整库重解密；实测一次重建 13 个库 ≈9.4 s。现在 `workIsFreshSync` 仅 ≈29 ms 的 stat 对比，`--no-refresh` 直接跳过；`--refresh` 只重建 `work/`。
+- **`--refresh` 不再强制重建文件/视频索引**：`sandboxEnv` 不再设置 `WEFLOW_NATIVE_REFRESH_FILE_INDEX` / `WEFLOW_NATIVE_REFRESH_VIDEO_INDEX`；文件索引（`wechat-export-file-index/v2`）与视频索引各有 600 s TTL，并按 `msg/file` 树标记、attach 月份目录、跟踪文档目录 mtime 判断是否重建；需要强制时显式设置环境变量或传 `--refresh-video-index`。
+- **查询类命令单次 `info`**：`native-backend.py info --json --sessions-limit N [--with-contacts]` 在一个进程里返回 `version + check + sessions[+contacts]`；`--check` 用 `--sessions-limit 0` 跳过会话扫描。本机 `--list --json` ≈0.9 s、`--check --json` ≈1.1 s、`--list-contacts --json` ≈0.95 s、`--dry-run` ≈1.0 s；4.2 wrapper 对 `--list/--list-contacts/--check/--dry-run` 走 passthrough，不再触发 dry-run 规划、撤回映射与导出后审计。
+- **轻量档 `--summary`**：默认 `types` 只含文本类（`text,file,link,miniprogram,history,quote,transfer,redpacket,location,card,call,system,other`），`mediaStrategy='none'`，wrapper 跳过媒体映射、视频索引、表情 seed、撤回映射与 dry-run 规划；`file` 消息保留 `fileName`/`text`，`media` 缺失原因记 `media-skipped`。适合总结场景，避免在无图片/视频/语音的会话上付媒体初始化成本。
+- **视频索引复用**：`readVideoIndex` / `runCheck` 先读 `work/video_index.json`（`buildVideoIndexFromCache`），缺失/无效时才回退全目录扫描；`native-backend.py` 侧另有 `prepare_video_index` 的 TTL。
+- **搜索走 FTS**：见 6.9，本机 ≈3.5–5 s（旧 ≈9 分钟）。
+- **微信运行时的 mtime-only 容忍**：微信在线时每 1–2 分钟把 WAL checkpoint 回主 `.db`（`contact.db`/`contact_fts.db`/`session.db` 等，size 不变、只有 mtime 变）。`freshness.mjs` 在 stamp 写入后的 `WECHAT_EXPORT_REFRESH_TTL_SECONDS`（默认 600 秒）内，只对“文件集相同、size 相同、keys 相同、仅 mtime 不同”的差异视为新鲜，不触发重建；size 变化、增删库、keys 变化不受 TTL 保护，永远触发重建。TTL 过后若 mtime 仍不同则重建一次并刷新 stamp。`WECHAT_EXPORT_REFRESH_TTL_SECONDS=0` 可关闭该容忍。
 - 媒体抽取按**有媒体的日期**，而不是逐条消息；原生后端把整个 `[首日, 末日]` 合并成一次 `export --media`（`strategyUsed=range`），外部 weflow-cli 仍按天。
+- 原生 `--media` 只在实际需要时才初始化：`cmd_export` 计算 `need_files` / `need_video` 后才建 `file_index`、`prepare_video_index`、语音/图片映射；`--summary` / `--types text` 不进入这些路径。
 - 原生 `--media` 的图片规划只遍历导出消息所在月份的 `attach/<top>/<YYYY-MM>/Img`（转发记录里的图片 md5 例外，跨月回退全量），并在无待解密文件时跳过 `derive_image_key`；`derive_image_key` 优先探测本次待解密的候选 `.dat`，不做递归 glob。
 - 视频索引 `work/video_index.json` 按 mtime/size 增量；`--media` 默认直接读缓存（`load_video_index`），只有缓存缺失、超过 `WEFLOW_NATIVE_VIDEO_INDEX_TTL`（默认 600 秒）或显式刷新（`--refresh-video-index` / `WEFLOW_NATIVE_REFRESH_VIDEO_INDEX=1`）才重建。重建时 `attach` 只下钻 `Rec` 目录。
 - `native-weflow.mjs --version` 直接输出常量不启动 Python；shim 启动 Python 时清掉宿主 `PYTHONPATH`。`native-backend.py` 与 `export.py` 懒加载 `media`/`net`/`sticker`/`zstandard`，纯文本导出不付这部分启动成本。
+- 本机实测（2026-12-21）：`--list --json` 0.85–0.98 s；`--check --json` 1.06 s；`--list-contacts --json` 0.95 s；`--dry-run --json` 0.98 s；单目标 `--summary` 2.47 s（首次触发 `work/` 重建 9.4 s）；双目标 `--summary --no-refresh` 14.9 s（109 条消息，text 89 / quote 10 / file 3 / system 3 / call 1 / history 3）；`info --json --sessions-limit 1000 --with-contacts` 1.74 s；`search` 整命令 ≈5.5 s（脚本 ≈3.5–5 s：影子表 FTS ≈1.1 s + 补扫 ≈2.5–3 s + 名字映射 ≈0.5 s）。
 - 本机实测（2026-12-18，492 会话、30 天单群）：纯文本 35 s → 7–8 s；全类型含媒体 ≈228 s → 26 s（冷缓存）/ 20–25 s（热缓存），其中媒体抽取单次 ≈5 s。
 - 视频扫描是本地目录遍历，最多 25 万文件；超过会截断并告警。
 - 图片/文件在 `raw/` 与 `media/` 之间优先硬链接（`raw/` 已是 weflow-cli 写出的副本）；**视频从微信源复制**，避免编辑导出文件反向修改 `msg/video`。`--prune-raw` 可删除 `raw/` 目录项（图片/文件的硬链接不会额外占空间）。
@@ -581,7 +602,7 @@ revokebatchmessage(local_id, batch_id, msg_unique_id, session_name,
 
 ## 10. 测试矩阵
 
-`npm test` 当前 88 项 Node 测试 + 77 项 Python 测试，全部通过。
+`npm test` 当前 94 项 Node 测试 + 82 项 Python 测试，全部通过。
 
 | 编号 | 测试 | 覆盖 |
 | --- | --- | --- |
@@ -643,13 +664,19 @@ revokebatchmessage(local_id, batch_id, msg_unique_id, session_name,
 | TC-056 | 原生媒体区间合并 | `media-range.test.mjs`：native shim 一次 `--from/--to` 抽取（`strategyUsed=range`）；假 CLI 仍逐日 `--date`；`--media-strategy day` 强制逐日；`--version` 不 spawn Python |
 | TC-057 | 月度图片规划 | `test_media_planning.py`：`_list_image_dirs`/`_plan_images` 只扫目标月份；转发记录 md5 跨月回退；无待解密时跳过 `derive_image_key`；候选采样优先 |
 | TC-058 | 视频索引缓存与扫描收窄 | `test_media_planning.py`/`test_native_cache.py`：attach 只扫 `Rec`（未知子目录保留回退）；`prepare_video_index` 命中 TTL 缓存、过期/强制/缺失时刷新 |
+| TC-059 | 源库新鲜度只认主 `.db` | `freshness.test.mjs`：WAL/SHM 变化不算新鲜度变化；主 `.db` size 变化/keys 变化立即失效；TTL 内仅 mtime 变化不算失效，TTL 过后重新失效 |
+| TC-060 | `info` 合并查询 | `test_native_backend.py`：`info --with-contacts` 一次返回 version/check/sessions/contacts；无 `--with-contacts` 不扫联系人；`--sessions-limit 0` 跳过会话 |
+| TC-061 | 文件索引跳过媒体目录 | `test_native_cache.py`：`.tmp/.dat/.thumb/Img` 不入索引；`Rec/.../F/...` 文档纳入；TTL 内复用、TTL 0 重建 |
+| TC-062 | 搜索 FTS 快路径 | `test_search.py`：FTS 命中 + 补扫非索引类型 + 无 FTS 的会话；时间窗为空/会话名命中；`--no-supplement` |
+| TC-063 | `--summary` 轻量档 | `e2e.test.mjs`：只导出文本承载类型，不产生图片/视频媒体，`manifest.query.types` 不含 image/video；`args.test.mjs` 支持 `--summary/--no-summary` |
+| TC-064 | 视频索引缓存复用 | `video.test.mjs`：`buildVideoIndexFromCache` 读取 `work/video_index.json`，跳过不存在文件，仍能解析 mp4 与旁路海报；缺失返回 null |
 
 端到端测试用 `tests/fixtures/fake-weflow.mjs` 模拟 `weflow-cli` 的 CLI 契约，并构造一个合成微信账号目录（`db_storage/message/message_0.db` + `msg/video/2026-01/<md5>.mp4`），因此无需真实微信数据即可回归。
 
 ## 11. 已知限制
 
 1. **V2 视频/图片**：V2 视频由 `lib/v2_decode.py` 解码，video-only 导出现在也会走 native `--media`；V2 图片已用真实样本验证。普通 WXGF/H.265 图片走 vendor `prepare_wxam`，本机无真实 WXGF 样本。
-2. **work/ 新鲜度**：默认按源库 `.db`/`-wal`/`keys.json` 指纹自动重建；`--no-refresh` 可读旧快照。微信内存中尚未落盘的消息仍无法保证读到。
+2. **work/ 新鲜度**：默认按源库主 `.db` 文件（`message|general|contact|session|media|hardlink|head_image|emoticon/`，不含 WAL/SHM）的 mtime+size 与 `keys.json` 指纹自动重建；stamp 写入后 600 秒内仅 mtime 变化（微信 checkpoint）不触发重建，size/keys/文件集变化立即触发。`--no-refresh` 可读旧快照，`--refresh` 强制重建。微信内存中尚未落盘、或只在 WAL 里的新消息不会被新鲜度检查感知，需要时用 `--refresh` 强制重建（或等微信落盘）。
 3. **4.1 语音**：4.2 已导出 WAV（`media/voice/` + `<audio>`）；4.1 走 `wechat41-export.mjs` 自动生成映射，代码路径已实现，但本机无 4.1 数据，真机验证待补。
 4. **实时库一致性**：普通 `audit` 已用 `coverage.boundary` 并扣除同秒尾部行；旧导出无边界时仍可能误报。
 5. **宽范围媒体**：原生后端 `auto` 一次抽取整个媒体区间（只含本次范围的图片/文件）；外部 weflow-cli >31 天默认全量抽取，可能慢/占空间，可用 `--media-strategy day` 或收窄范围。

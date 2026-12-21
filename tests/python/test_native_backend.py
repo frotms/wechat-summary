@@ -290,6 +290,32 @@ class NativeBackendTest(unittest.TestCase):
             self.assertTrue(data["configuration"]["messageDatabase"])
             self.assertTrue(data["dependencies"]["required"]["zstandard"])
 
+    def test_info_combines_check_sessions_contacts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _work, _account, cfg = self.make_fixture(root)
+            res = self.run_native(root, cfg, "info", "--json", "--sessions-limit", "10")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            data = json.loads(res.stdout)
+            self.assertTrue(data["success"])
+            self.assertEqual(data["version"], "native-4.2")
+            self.assertTrue(data["check"]["configuration"]["messageDatabase"])
+            self.assertEqual([s["username"] for s in data["sessions"]], [TARGET])
+            self.assertNotIn("contacts", data)
+
+            res = self.run_native(
+                root, cfg, "info", "--json", "--sessions-limit", "10", "--with-contacts")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            data = json.loads(res.stdout)
+            self.assertTrue(any(c["username"] == "wxid_lisi" for c in data["contacts"]))
+
+            # sessions-limit 0 skips the session list (used by `--check`).
+            res = self.run_native(root, cfg, "info", "--json", "--sessions-limit", "0")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            data = json.loads(res.stdout)
+            self.assertEqual(data["sessions"], [])
+            self.assertTrue(data["check"]["configuration"]["messageDatabase"])
+
 
 if __name__ == "__main__":
     unittest.main()

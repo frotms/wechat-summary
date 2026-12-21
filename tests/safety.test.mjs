@@ -9,6 +9,7 @@ test('read-only commands are allowed', () => {
     ['sessions', '--json', '--limit', '10'],
     ['contacts', '--json'],
     ['media', '--type', 'video', '--json'],
+    ['info', '--json', '--sessions-limit', '10'],
     ['export', '123@chatroom', 'json', '--media'],
     ['export', '123@chatroom', 'md'],
   ]) {

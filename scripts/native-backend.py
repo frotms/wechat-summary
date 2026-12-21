@@ -419,44 +419,229 @@ def prepare_target_stickers(work: Path, account: Path, msgs):
 
 
 
-FILE_INDEX_SCHEMA = "wechat-export-file-index/v1"
+FILE_INDEX_SCHEMA = "wechat-export-file-index/v2"
+
+# Folder names under `msg/attach/<top>/<YYYY-MM>/` that hold only decrypted
+# images (`.dat`). The file index never accepts `.dat`, so those directories
+# are skipped at the directory level (205k files on a real account).
+_ATTACH_SKIP_DIRS = {"img", "image"}
+
+# Root-relative basenames that are created by exports / caches, never by
+# WeChat's message attachment store.
+_IGNORED_BASENAMES = {"thumbs.db", "desktop.ini"}
+_IGNORED_SUFFIXES = (".dat", ".mp4", ".thumb", ".db", ".db-wal", ".db-shm", ".tmp", ".part")
+
+
+def _file_index_roots(account: Path):
+    return [account / "msg" / "file", account / "msg" / "attach"]
+
+
+def _attach_doc_dirs(attach: Path):
+    """All attach dirs that can hold documents (recursive, skipping Img).
+
+    Layout is `attach/<top>/<YYYY-MM>/{Img,Rec,History,Ann}`. `Rec` nests
+    `<hash>/F/<n>/...` (and an `Img` dir with thumbnails). `Img` dirs hold
+    only `.dat` images / thumbnails and are never listed.
+    """
+    out = []
+    if not attach.is_dir():
+        return out
+    try:
+        tops = list(os.scandir(attach))
+    except OSError:
+        return out
+    for top in tops:
+        if not top.is_dir():
+            continue
+        try:
+            months = list(os.scandir(top.path))
+        except OSError:
+            continue
+        for month in months:
+            if not month.is_dir():
+                continue
+            try:
+                kinds = list(os.scandir(month.path))
+            except OSError:
+                continue
+            for kind in kinds:
+                if kind.is_dir():
+                    if kind.name.lower() in _ATTACH_SKIP_DIRS:
+                        continue
+                    out.append(kind.path)
+                elif kind.is_file():
+                    out.append(month.path)
+    return out
+
+
+def _walk_doc_dir(root):
+    """Yield (dirpath, filenames) under a doc dir, skipping nested Img dirs."""
+    stack = [root]
+    while stack:
+        current = stack.pop()
+        try:
+            entries = list(os.scandir(current))
+        except OSError:
+            continue
+        names = []
+        for entry in entries:
+            if entry.is_dir():
+                if entry.name.lower() in _ATTACH_SKIP_DIRS:
+                    continue
+                stack.append(entry.path)
+            elif entry.is_file():
+                names.append(entry.name)
+        yield current, names
+
+
+def _file_index_signature(roots, tracked_dirs):
+    """Cheap change detector: stat month dirs + tracked doc dirs only.
+
+    Creating a file in `Rec/<hash>/F/1/` adds a new `<hash>` dir to `Rec`,
+    which bumps `Rec`'s mtime; a new `History`/`Ann` file bumps that dir's
+    mtime; a new month or top folder bumps the month/top mtime. So statting
+    each month dir plus the doc dirs recorded at the last walk catches new
+    documents without listing `Img` or descending into `Rec/<hash>/F/*`.
+    """
+    marks = []
+    attach = None
+    for root in roots:
+        if root.name == "attach":
+            attach = root
+            break
+    if attach is not None and attach.is_dir():
+        try:
+            tops = list(os.scandir(attach))
+        except OSError:
+            tops = []
+        for top in tops:
+            if not top.is_dir():
+                continue
+            try:
+                for month in os.scandir(top.path):
+                    if not month.is_dir():
+                        continue
+                    try:
+                        marks.append([month.path, month.stat().st_mtime_ns])
+                    except OSError:
+                        continue
+            except OSError:
+                continue
+    for path in tracked_dirs or []:
+        try:
+            marks.append([path, os.stat(path).st_mtime_ns])
+        except OSError:
+            # A removed dir shows up as a changed signature and forces a walk.
+            marks.append([path, 0])
+    marks.sort(key=lambda item: item[0])
+    return [["attach", len(marks), hashlib.sha1(
+        json.dumps(marks, ensure_ascii=False).encode("utf-8")).hexdigest()]]
+
+
+def _file_tree_marker(root: Path):
+    """Walk `msg/file` (15k files) -> (file count, xor of dir mtimes)."""
+    files = 0
+    marker = 0
+    for dp, _dns, names in os.walk(root):
+        files += len(names)
+        try:
+            marker ^= os.stat(dp).st_mtime_ns
+        except OSError:
+            pass
+    return files, marker
+
+
+def _walk_file_index(roots):
+    """Return (index, attach_doc_dirs, file_roots_info)."""
+    index = {}
+    doc_dirs = []
+
+    def add(dirpath, names):
+        for name in names:
+            low = name.lower()
+            if low in _IGNORED_BASENAMES or low.endswith(_IGNORED_SUFFIXES):
+                continue
+            index.setdefault(low, os.path.join(dirpath, name))
+
+    for root in roots:
+        if not root.is_dir():
+            continue
+        if root.name == "attach":
+            for doc_dir in _attach_doc_dirs(root):
+                doc_dirs.append(doc_dir)
+                for dirpath, names in _walk_doc_dir(doc_dir):
+                    add(dirpath, names)
+            continue
+        for dirpath, _dirs, names in os.walk(root):
+            add(dirpath, names)
+    return index, doc_dirs
 
 
 def file_index(work: Path, account: Path):
+    """Map lower-case basename -> local path for `msg/file` + attach documents.
+
+    Freshness has two layers:
+      1. TTL (`WEFLOW_NATIVE_FILE_INDEX_TTL`, default 600 s): while the cache
+         was checked within the TTL it is trusted as-is (no filesystem work).
+      2. After the TTL a cheap directory signature (attach month/dirs mtimes
+         + a `msg/file` marker) is compared; if unchanged the cache is kept
+         and re-marked, otherwise a full walk runs.
+    `WEFLOW_NATIVE_REFRESH_FILE_INDEX=1` forces a full rebuild.
+    """
     cache = work / "_native_file_index.json"
-    roots = [account / "msg" / "file", account / "msg" / "attach"]
+    roots = _file_index_roots(account)
     root_names = [str(path) for path in roots]
+    file_root = roots[0]
     try:
         ttl = max(0, int(os.environ.get("WEFLOW_NATIVE_FILE_INDEX_TTL", "600")))
     except ValueError:
         ttl = 600
     force = os.environ.get("WEFLOW_NATIVE_REFRESH_FILE_INDEX") == "1"
+    now = time.time()
     if cache.is_file() and not force:
         try:
             payload = json.loads(cache.read_text(encoding="utf-8"))
-            built = float(payload.get("builtAt") or 0)
             if (payload.get("schema") == FILE_INDEX_SCHEMA
-                    and payload.get("roots") == root_names
-                    and time.time() - built <= ttl):
-                return payload.get("files") or {}
+                    and payload.get("roots") == root_names):
+                checked = float(payload.get("checkedAt") or payload.get("builtAt") or 0)
+                if ttl > 0 and now - checked <= ttl:
+                    return payload.get("files") or {}
+                file_meta = payload.get("fileRoot") or {}
+                marker_ok = False
+                if file_root.is_dir():
+                    files, marker = _file_tree_marker(file_root)
+                    marker_ok = (files == file_meta.get("files")
+                                 and marker == file_meta.get("marker"))
+                else:
+                    marker_ok = file_meta.get("files", 0) == 0
+                attach_sig = _file_index_signature(roots, payload.get("docDirs") or [])
+                if marker_ok and payload.get("signature") == attach_sig:
+                    payload["checkedAt"] = now
+                    try:
+                        cache.write_text(json.dumps(payload, ensure_ascii=False),
+                                         encoding="utf-8")
+                    except OSError:
+                        pass
+                    return payload.get("files") or {}
         except (OSError, ValueError, TypeError) as exc:
             print(f"! [NATIVE_FILE_INDEX_INVALID] 文件索引缓存不可读（{exc}）；已重建",
                   file=sys.stderr)
-    index = {}
-    for root in roots:
-        if not root.is_dir():
-            continue
-        for dirpath, _dirs, names in os.walk(root):
-            for name in names:
-                low = name.lower()
-                if low.endswith((".dat", ".mp4", ".thumb", ".db")):
-                    continue
-                index.setdefault(low, os.path.join(dirpath, name))
+    index, doc_dirs = _walk_file_index(roots)
+    if file_root.is_dir():
+        files, marker = _file_tree_marker(file_root)
+        file_meta = {"files": files, "marker": marker}
+    else:
+        file_meta = {"files": 0, "marker": 0}
+    signature = _file_index_signature(roots, doc_dirs)
     try:
         cache.write_text(json.dumps({
             "schema": FILE_INDEX_SCHEMA,
-            "builtAt": time.time(),
+            "builtAt": now,
+            "checkedAt": now,
             "roots": root_names,
+            "signature": signature,
+            "fileRoot": file_meta,
+            "docDirs": doc_dirs,
             "files": index,
         }, ensure_ascii=False), encoding="utf-8")
     except OSError:
@@ -647,8 +832,7 @@ def write_assets(store, msgs, output: Path, talker: str, account: Path, work: Pa
     return {"assets": {"dir": assets_name, "items": len(manifest["messages"])}}
 
 
-def cmd_check():
-    _cfg, work, account = context()
+def check_payload(work: Path):
     deps = {}
     for name in ("zstandard", "cryptography"):
         try:
@@ -656,7 +840,7 @@ def cmd_check():
             deps[name] = True
         except Exception:
             deps[name] = False
-    payload = {
+    return {
         "success": True,
         "schema": "weflow-check/v1",
         "runtime": {
@@ -671,19 +855,30 @@ def cmd_check():
         "wechatClient": {
             "running": True,
             "version": "4.2 (native)",
-            "dataDirs": [str(account)],
+            "dataDirs": [str(account_from_work(work))] if account_from_work(work) else [],
             "compatibility": {"verdict": "native"},
         },
     }
-    print(json.dumps(payload, ensure_ascii=False))
+
+
+def account_from_work(work: Path):
+    try:
+        cfg = json.loads(config_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    root = os.environ.get("WEFLOW_NATIVE_ACCOUNT") or cfg.get("accountRoot") or ""
+    return str(Path(root).resolve()) if root else ""
+
+
+def cmd_check():
+    _cfg, work, _account = context()
+    print(json.dumps(check_payload(work), ensure_ascii=False))
     return 0
 
 
-def cmd_sessions(args):
-    _cfg, work, account = context()
+def session_rows(work: Path, account: Path, limit: int = 0):
     store = make_store(work, account)
     rows = []
-    limit = int(args.limit or 0)
     for item in store.sessions():
         rows.append({
             "username": item.get("username") or "",
@@ -696,12 +891,10 @@ def cmd_sessions(args):
         })
         if limit and len(rows) >= limit:
             break
-    print(json.dumps({"success": True, "sessions": rows}, ensure_ascii=False))
-    return 0
+    return rows
 
 
-def cmd_contacts(args):
-    _cfg, work, account = context()
+def contact_rows(work: Path, limit: int = 0):
     rows = []
     db = work / "contact" / "contact.db"
     if db.is_file():
@@ -722,10 +915,47 @@ def cmd_contacts(args):
                 conn.close()
         except sqlite3.Error:
             pass
-    limit = int(args.limit or 0)
     if limit:
         rows = rows[:limit]
-    print(json.dumps({"success": True, "contacts": rows}, ensure_ascii=False))
+    return rows
+
+
+def cmd_sessions(args):
+    _cfg, work, account = context()
+    limit = int(args.limit or 0)
+    print(json.dumps({"success": True, "sessions": session_rows(work, account, limit)},
+                     ensure_ascii=False))
+    return 0
+
+
+def cmd_contacts(args):
+    _cfg, work, _account = context()
+    limit = int(args.limit or 0)
+    print(json.dumps({"success": True, "contacts": contact_rows(work, limit)},
+                     ensure_ascii=False))
+    return 0
+
+
+def cmd_info(args):
+    """check + sessions (+ contacts) in one process.
+
+    Each native command pays ~0.4 s of Python startup + imports; a plain
+    export used to spawn --version, check, sessions and contacts separately.
+    One `info` call replaces all four.
+    """
+    _cfg, work, account = context()
+    sessions_limit = int(args.sessions_limit or 0)
+    payload = {
+        "success": True,
+        "version": "native-4.2",
+        "check": check_payload(work),
+        # sessions_limit <= 0 skips the session list (e.g. `--check` only needs
+        # the environment payload and should not pay for the session scan).
+        "sessions": session_rows(work, account, sessions_limit) if sessions_limit > 0 else [],
+    }
+    if args.with_contacts:
+        payload["contacts"] = contact_rows(work, int(args.contacts_limit or 0))
+    print(json.dumps(payload, ensure_ascii=False))
     return 0
 
 
@@ -779,7 +1009,17 @@ def cmd_export(args):
         prepare_target_voices(store, work, args.talker, msgs)
         prepare_target_images(store, work, account, msgs)
         msgs = store.messages(args.talker, since=since, until=until, limit=limit)
-    files = file_index(work, account)
+    # The file index maps attachment basenames -> local docs. Only pay for it
+    # when this export actually has file messages or forwarded records. Note
+    # forwarded *images/videos* also need it (annotate_record_media resolves
+    # them through `store`, which uses the image/video index, not this map).
+    need_files = any(
+        item.get("kind") == "file"
+        or any(rec.get("kind") == "file"
+               for rec in (item.get("content") or {}).get("records") or [])
+        for item in msgs
+    )
+    files = file_index(work, account) if need_files else {}
     rows = [to_weflow(item, store=store, files=files) for item in msgs]
     output = Path(args.output).resolve()
     output.mkdir(parents=True, exist_ok=True)
@@ -834,6 +1074,13 @@ def main():
         ap.add_argument("--limit", type=int, default=5000)
         ap.add_argument("--json", action="store_true")
         return cmd_contacts(ap.parse_args(argv[1:]))
+    if command == "info":
+        ap = argparse.ArgumentParser()
+        ap.add_argument("--sessions-limit", type=int, default=1000)
+        ap.add_argument("--contacts-limit", type=int, default=5000)
+        ap.add_argument("--with-contacts", action="store_true")
+        ap.add_argument("--json", action="store_true")
+        return cmd_info(ap.parse_args(argv[1:]))
     if command == "export":
         ap = argparse.ArgumentParser()
         ap.add_argument("talker")

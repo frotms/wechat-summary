@@ -1,14 +1,28 @@
 {
   "name": "wechat-export",
-  "version": "1.14.0",
+  "version": "1.15.0",
   "category": "other/wechat",
   "source": "自建",
   "status": "draft",
   "author": "chenxi liu",
   "license": "MIT",
   "createdAt": "2026-11-16",
-  "updatedAt": "2026-11-27",
+  "updatedAt": "2026-12-21",
   "changelog": [
+    {
+      "version": "1.15.0",
+      "date": "2026-12-21",
+      "author": "chenxi liu",
+      "changes": [
+        "work/ 新鲜度只认源库主 .db 文件 + keys.json（排除 WAL/SHM），微信在线不再反复整库重解密；stamp 后 600 s 内仅 mtime 变化（WAL checkpoint）不触发重建（WECHAT_EXPORT_REFRESH_TTL_SECONDS 可调/关闭）",
+        "--refresh 不再强制重建 native 文件/视频索引（各有 600s TTL，可用 WEFLOW_NATIVE_REFRESH_FILE_INDEX/VIDEO_INDEX=1 强制）",
+        "新增 native-backend.py info：一次返回 version/check/sessions/contacts；--check/--list/--list-contacts/--dry-run 走单次调用（≈1 s）",
+        "新增 --summary 轻量档：只导出文本承载类型并跳过媒体/表情/撤回映射与 dry-run 规划",
+        "wechat42-search.py 改为 FTS 影子表（_content + _aux_N）+ 定向补扫；--full 保留旧全库扫描（整命令 ≈5.5 s，旧 ≈9 分钟）",
+        "JS 侧视频索引优先复用 work/video_index.json；4.2 wrapper 查询模式 passthrough",
+        "测试增至 94 项 Node + 82 项 Python"
+      ]
+    },
     {
       "version": "1.14.0",
       "date": "2026-11-27",

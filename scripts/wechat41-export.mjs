@@ -44,6 +44,8 @@ function usage() {
   --fetch-articles                 显式联网抓取公众号正文（仅 mp.weixin.qq.com）
   --download-stickers              显式联网下载本机缺失的表情（Tencent 白名单）
   --no-audit                       导出后不跑完整性校验
+  --summary                        轻量档：只导出有文字的消息，不初始化媒体（见 wechat-export.mjs --help）
+  --list / --check / --dry-run     只读查询：跳过撤回映射和导出后校验
 
 示例:
   node scripts/wechat41-export.mjs --target "项目群" --days 7
@@ -364,11 +366,23 @@ function nativeEnv(configPath, workDir, accountRoot, python, values = {}) {
   if (values.noStickerMap) env.WEFLOW_NATIVE_NO_STICKER = '1'
   if (values.fetchArticles) env.WEFLOW_NATIVE_FETCH_ARTICLES = '1'
   if (values.downloadStickers) env.WEFLOW_NATIVE_DOWNLOAD_STICKERS = '1'
-  if (values.refresh) {
-    env.WEFLOW_NATIVE_REFRESH_FILE_INDEX = '1'
-    env.WEFLOW_NATIVE_REFRESH_VIDEO_INDEX = '1'
-  }
+  // File/video indexes persist under work/ and validate themselves (TTL +
+  // directory signature). Rebuilding them on every `--refresh` was the main
+  // cost of the "refresh once, then export" flow; set
+  // WEFLOW_NATIVE_REFRESH_FILE_INDEX=1 / WEFLOW_NATIVE_REFRESH_VIDEO_INDEX=1
+  // explicitly when a full rebuild is needed.
   return env
+}
+
+/**
+ * Read-only modes that must not build revoke maps or run the post-export
+ * audit. The 4.1 wrapper also skipped decrypt for them before; decrypt41
+ * already skips fresh DBs by mtime, so we keep it (it populates work/ when
+ * missing) and only skip the export-only steps.
+ */
+function isQueryMode(args) {
+  return args.some((arg) => ['--list', '--list-contacts', '--check', '--dry-run',
+    '-h', '--help', '--version', '-v'].includes(String(arg)))
 }
 
 function decrypt41({ configPath, python, workDir }) {
@@ -471,12 +485,15 @@ function nativeMain(values, rest, configPath, python, baseDir) {
   console.error(`4.1 原生后端：${info.decrypt?.ok || 0}/${info.decrypt?.total || 0} 个库已解密`)
 
   let revokeMap = null
-  const plan = nativeDryRun({ configPath, workDir, accountRoot, python, args: rest })
-  if (plan?.targets?.length && !values.noRevokeMap) {
-    revokeMap = buildRevokeMapNative({
-      python, targets: plan.targets, time: plan.time, baseDir, workDir,
-    })
-    if (revokeMap) console.error(`撤回映射: ${revokeMap}`)
+  const queryMode = isQueryMode(rest)
+  if (!queryMode) {
+    const plan = nativeDryRun({ configPath, workDir, accountRoot, python, args: rest })
+    if (plan?.targets?.length && !values.noRevokeMap) {
+      revokeMap = buildRevokeMapNative({
+        python, targets: plan.targets, time: plan.time, baseDir, workDir,
+      })
+      if (revokeMap) console.error(`撤回映射: ${revokeMap}`)
+    }
   }
 
   const finalArgs = [
@@ -490,7 +507,7 @@ function nativeMain(values, rest, configPath, python, baseDir) {
     env: nativeEnv(configPath, workDir, accountRoot, python, values),
   })
   if (revokeMap) rmSync(revokeMap, { force: true })
-  if ((res.status ?? 0) === 0 || res.status === 5) {
+  if (!queryMode && ((res.status ?? 0) === 0 || res.status === 5)) {
     if (!values.noAudit) {
       const output = outputDirFromArgs(rest)
       if (output) {

@@ -83,8 +83,9 @@ setup:
 
 export:
   所有参数原样传给 scripts/wechat-export.mjs；额外支持：
-  --refresh                强制重建 work/（以及 sandbox）
+  --refresh                强制重建 work/（以及 sandbox）；不再强制重建文件/视频索引
   --no-refresh             跳过自动检查，直接读已有 work/（最快）
+  --summary                轻量档：只导出文本承载类型（text/file/link/转发/引用等），不初始化图片/视频/语音/表情媒体
   --no-media-map           不生成视频/图片补全映射（只依赖 weflow manifest）
   --with-media-map         强制生成 media-map（native 默认会跳过冗余映射）
   --no-sticker-map         不生成表情包映射（表情只保留文字标签）
@@ -195,6 +196,12 @@ function parseFlags(args) {
 function exportNeedsMedia(args) {
   try {
     const { opts } = parseArgv(args)
+    if (opts.media === false) return false
+    if (opts.mediaStrategy && String(opts.mediaStrategy).toLowerCase() === 'none') return false
+    // `--summary` is the lightweight tier: text-bearing message kinds
+    // (including file names) with media extraction off by default. An explicit
+    // --types still wins.
+    if (opts.summary && opts.types === undefined && !opts.mediaStrategy) return false
     return typesNeedMedia(opts.types)
   } catch {
     // Unknown flags should fail later in the main parser; assume media so we
@@ -203,12 +210,40 @@ function exportNeedsMedia(args) {
   }
 }
 
+function summaryRequested(args) {
+  try {
+    const { opts } = parseArgv(args)
+    return Boolean(opts.summary) && opts.types === undefined && !opts.mediaStrategy
+  } catch {
+    return false
+  }
+}
+
 function exportNeedsNativeAssets(args) {
   try {
     const { opts } = parseArgv(args)
+    if (opts.media === false) return false
+    if (opts.mediaStrategy && String(opts.mediaStrategy).toLowerCase() === 'none') return false
+    if (opts.summary && opts.types === undefined && !opts.mediaStrategy) return false
     return typesNeedNativeAssets(opts.types)
   } catch {
     return true
+  }
+}
+
+/**
+ * Read-only query modes that must not touch work/, maps or the audit step.
+ * The wrapper used to treat them like exports: `--list --json` paid for a
+ * freshness check, a dry-run plan and a post-export audit of a directory
+ * that was never written (exiting 1 with "不是有效的导出目录").
+ */
+function isPassthroughMode(args) {
+  try {
+    const { opts } = parseArgv(args)
+    return Boolean(opts.help || opts.version || opts.check || opts.list
+      || opts.listContacts || opts.dryRun)
+  } catch {
+    return false
   }
 }
 
@@ -366,10 +401,12 @@ function sandboxEnv(config, values = {}) {
   if (values.noStickerMap) env.WEFLOW_NATIVE_NO_STICKER = '1'
   if (values.fetchArticles) env.WEFLOW_NATIVE_FETCH_ARTICLES = '1'
   if (values.downloadStickers) env.WEFLOW_NATIVE_DOWNLOAD_STICKERS = '1'
-  if (values.refresh) {
-    env.WEFLOW_NATIVE_REFRESH_FILE_INDEX = '1'
-    env.WEFLOW_NATIVE_REFRESH_VIDEO_INDEX = '1'
-  }
+  // File/video indexes persist under work/ and validate themselves (TTL +
+  // directory signature / mtime-size md5 cache). `--refresh` only rebuilds
+  // the decrypted databases; forcing a full index walk on every refresh made
+  // the common "refresh once, then export" flow pay for it every time. Set
+  // WEFLOW_NATIVE_REFRESH_FILE_INDEX=1 / WEFLOW_NATIVE_REFRESH_VIDEO_INDEX=1
+  // explicitly when a rebuild is really needed.
   return env
 }
 
@@ -548,6 +585,26 @@ function runExport(values, args) {
   const incrementalMode = args.some((arg) => arg === '--incremental' || String(arg).startsWith('--incremental='))
   const encryptedMode = args.some((arg) => String(arg) === '--encrypt' || String(arg).startsWith('--encrypt=') || String(arg) === '--remove-plaintext' || String(arg).startsWith('--remove-plaintext='))
   const nativeDefault = !values.legacyWeflow
+
+  // Read-only query modes (`--list`, `--list-contacts`, `--check`, `--dry-run`,
+  // help/version) do not export anything: forward them straight to the main
+  // script with the native backend. They used to fall through the export
+  // path, which ran a freshness check, a dry-run planner and a post-export
+  // audit (which then failed on the missing output directory).
+  if (isPassthroughMode(args)) {
+    if (!existsSync(config.workDir)) {
+      console.error('明文 work/ 不存在，重建 work/ ...')
+      runSetup({ toolDir: config.toolDir, accountRoot: config.accountRoot, baseDir: config.baseDir },
+        { stderr: true, nativeOnly: nativeDefault })
+    }
+    const forward = [...args]
+    if (!values.legacyWeflow && !forward.includes('--weflow')) forward.push('--weflow', NATIVE_WEFLOW)
+    const res = run(process.execPath, [MAIN, ...forward, '--weflow-config', sandboxConfigPath(config)], {
+      env: sandboxEnv(config, values), allowNonZero: true,
+    })
+    process.exit(res.status ?? 0)
+  }
+
   if (values.refresh) {
     runSetup({ ...values, toolDir: config.toolDir, accountRoot: config.accountRoot, baseDir: config.baseDir },
       { stderr: true, nativeOnly: nativeDefault })
@@ -591,6 +648,10 @@ function runExport(values, args) {
   // sticker maps. Skipping them avoids media scans and the sticker-seed memory
   // scan entirely.
   const wantMedia = exportNeedsMedia(args)
+  // `--summary` is the lightweight tier: text-bearing message kinds only,
+  // no media/sticker/revoke maps unless explicitly requested. Skip the extra
+  // dry-run planner (2-3 s) and the revoke scan (0.6 s per target) too.
+  const summaryMode = summaryRequested(args)
   // In native mode, `export --media` (image/file types) already writes
   // images/files/videos/posters/voice/stickers. A separate media map would
   // rescan the same data. Keep it only for video/voice/emoji-only exports or
@@ -599,7 +660,7 @@ function runExport(values, args) {
     && exportNeedsNativeAssets(args)
   const wantMediaMap = wantMedia && !values.noMediaMap && !nativeAssets
   const wantStickers = wantMedia && !values.noStickerMap && !values.noMediaMap && !nativeAssets
-  const wantRevokeMap = !values.noRevokeMap
+  const wantRevokeMap = !values.noRevokeMap && !summaryMode
   if (!dryRun && !wantMedia) {
     console.error('导出类型不含媒体：跳过媒体/表情映射')
   }
