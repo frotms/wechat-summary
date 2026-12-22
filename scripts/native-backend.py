@@ -198,8 +198,7 @@ def record_media_path(store, record, files):
     if kind == "image":
         md5 = str(record.get("md5") or "").lower()
         if md5:
-            stem = store.hardlink_stem(md5, "image") or md5
-            return store._find_image(stem) or store._find_image(md5) or ""  # noqa: SLF001
+            return store.find_linked_image(md5) or ""
     elif kind == "video":
         md5 = str(record.get("md5") or "").lower()
         if md5:
@@ -273,49 +272,269 @@ def message_months(msgs):
     return months
 
 
-def prepare_target_images(store, work: Path, account: Path, msgs):
-    """Decrypt only the image md5s referenced by these messages.
+_XML_MD5_RE = re.compile(r'(?<![A-Za-z0-9_])(?:full)?md5="([0-9a-fA-F]{32})"')
+_IMAGE_STEM_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 
-    Plain image messages live in attach/<top>/<message month>/Img, so the scan
-    is limited to the months of the exported messages. Images inside forwarded
-    chat records are looked up in every month (their file month can differ
-    from the record's message month).
+
+def _image_base_stem(stem: str) -> str:
+    return stem[:-2] if stem[-2:].lower() in ("_h", "_t") else stem
+
+
+def _dir_names(path: Path, cache: dict):
+    """Lower-cased basename -> actual name for one directory (cached)."""
+    key = str(path)
+    names = cache.get(key)
+    if names is None:
+        try:
+            names = {entry.name.lower(): entry.name for entry in os.scandir(path)
+                     if entry.is_file()}
+        except OSError:
+            names = {}
+        cache[key] = names
+    return names
+
+
+def _image_in_dir(directory: Path, stem: str, listing: dict):
+    """Locate `<stem>[_h|_t].dat` in one Img dir; '' when absent."""
+    names = _dir_names(directory, listing)
+    if not names:
+        return ""
+    for suffix in ("", "_h", "_t"):
+        name = names.get(stem + suffix + ".dat")
+        if name:
+            return str(directory / name)
+    return ""
+
+
+def _hardlink_image_path(store, md5: str, attach: Path, prefer: str = "",
+                         dirs=None, exists_cache=None) -> str:
+    """Resolve an image hardlink row to an existing attach .dat file.
+
+    A hardlink md5 can point at several cached stems (e.g. `_h` thumbnails
+    of different messages); rows whose base stem equals `prefer` (the
+    message's own cache stem) win.
     """
-    md5s = set()
-    any_month_md5s = set()
+    rows = store.hardlink_rows(md5, "image")
+    if not rows:
+        return ""
+    dirs = dirs if dirs is not None else store.hardlink_dirs()
+    exists_cache = exists_cache if exists_cache is not None else {}
+    fallback = ""
+    for name, d1, d2 in rows:
+        if not name or not name.lower().endswith(".dat"):
+            continue
+        top = dirs.get(d1) or ""
+        month = dirs.get(d2) or ""
+        if not top or not month:
+            continue
+        path = str(attach / top / month / "Img" / name)
+        ok = exists_cache.get(path)
+        if ok is None:
+            ok = os.path.isfile(path)
+            exists_cache[path] = ok
+        if not ok:
+            continue
+        if prefer and _image_base_stem(os.path.splitext(name)[0]).lower() == prefer:
+            return path
+        if not fallback:
+            fallback = path
+    return fallback
+
+
+def _prepare_direct_images(store, work: Path, account: Path, talker: str, msgs):
+    """Plan direct image decryptions for the target.
+
+    Plain image messages carry the cache stem (`image_md5`); their file is
+    `attach/<md5(talker)>/<YYYY-MM or any month>/Img/<stem>[_h|_t].dat`.
+    Images inside forwarded chat records use the message md5, mapped through
+    hardlink.db. Both paths are direct (no attach tree scan, no image key
+    derivation when nothing is pending) and only unresolved md5s fall back
+    to the generic `prepare_images` scan.
+
+    Returns (md5s_all, pending, unresolved, aliases): md5s_all for WXAM
+    conversion, pending [(src_dat, work/_images/<rel>)], unresolved md5s and
+    image_md5 -> file base stem.
+    """
+    attach = account / "msg" / "attach"
+    images_dir = work / "_images"
+    listing = {}
+    top_months = {}
+
+    def months_for(top_hash: str):
+        months = top_months.get(top_hash)
+        if months is None:
+            try:
+                months = sorted((entry.name for entry in os.scandir(attach / top_hash)
+                                 if entry.is_dir()), reverse=True)
+            except OSError:
+                months = []
+            top_months[top_hash] = months
+        return months
+
+    def fresh_output(src: str, outdir: str, stem: str) -> bool:
+        """Same freshness rule as _plan_images: an existing output wins."""
+        try:
+            src_mtime = os.path.getmtime(src)
+        except OSError:
+            return False
+        base = stem
+        for suffix in ("", "_h", "_t"):
+            for ext in (".jpg", ".png", ".webp", ".gif"):
+                out = os.path.join(outdir, base + suffix + ext)
+                try:
+                    if os.path.getmtime(out) >= src_mtime:
+                        return True
+                except OSError:
+                    continue
+        return False
+
+    image_msgs = []
     for item in msgs:
         if item.get("kind") == "image":
-            md5 = str(item.get("image_md5") or "").lower()
-            if md5:
-                md5s.add(md5)
-                stem = store.hardlink_stem(md5, "image")
-                if stem:
-                    md5s.add(stem.lower())
+            image_msgs.append(("plain", item))
         for record in (item.get("content") or {}).get("records") or []:
-            if record.get("kind") != "image":
-                continue
-            md5 = str(record.get("md5") or "").lower()
+            if record.get("kind") == "image":
+                image_msgs.append(("record", record))
+    if not image_msgs:
+        return set(), [], set(), {}
+
+    top_hash = hashlib.md5(talker.encode("utf-8")).hexdigest()
+    top_dir = attach / top_hash
+    hard_md5s = set()
+    for kind, item in image_msgs:
+        if kind == "record":
+            md5 = str(item.get("md5") or item.get("thumb_md5") or "").lower()
             if md5:
-                md5s.add(md5)
-                any_month_md5s.add(md5)
-                stem = store.hardlink_stem(md5, "image")
-                if stem:
-                    md5s.add(stem.lower())
-                    any_month_md5s.add(stem.lower())
-    if not md5s:
-        return
+                hard_md5s.add(md5)
+        else:
+            raw = str(item.get("raw_content") or "")
+            if "md5=" in raw:
+                match = _XML_MD5_RE.search(raw)
+                if match:
+                    hard_md5s.add(match.group(1).lower())
+    store.prefetch_hardlink(hard_md5s, "image")
+    dirs = store.hardlink_dirs()
+
+    md5s = set()
+    unresolved = set()
+    pending = []
+    seen_src = set()
+    aliases = {}
+
+    def add_pending(src: str, stem: str):
+        if src in seen_src:
+            return
+        seen_src.add(src)
+        rel_dir = os.path.relpath(os.path.dirname(src), str(attach))
+        outdir = str(images_dir / rel_dir) if rel_dir else str(images_dir)
+        if fresh_output(src, outdir, stem):
+            return
+        pending.append((src, outdir))
+
+    for kind, item in image_msgs:
+        if kind == "record":
+            md5 = str(item.get("md5") or item.get("thumb_md5") or "").lower()
+            if not md5:
+                continue
+            md5s.add(md5)
+            src = _hardlink_image_path(store, md5, attach, prefer=md5, dirs=dirs)
+            if src:
+                add_pending(src, _image_base_stem(os.path.splitext(os.path.basename(src))[0]))
+            else:
+                unresolved.add(md5)
+            continue
+        stem = str(item.get("image_md5") or "").lower()
+        raw = str(item.get("raw_content") or "")
+        xml_match = _XML_MD5_RE.search(raw) if "md5=" in raw else None
+        xml_md5 = xml_match.group(1).lower() if xml_match else ""
+        if not _IMAGE_STEM_RE.match(stem or ""):
+            # No cache stem in packed_info_data: message md5 is the only key.
+            stem = xml_md5
+        if not stem:
+            continue
+        md5s.add(stem)
+        ts = item.get("ts")
+        month = ""
+        if ts:
+            try:
+                month = datetime.fromtimestamp(int(ts)).strftime("%Y-%m")
+            except (OverflowError, OSError, ValueError):
+                month = ""
+        src = ""
+        if month:
+            img_dir = top_dir / month / "Img"
+            src = _image_in_dir(img_dir, stem, listing)
+        if not src and xml_md5:
+            src = _hardlink_image_path(store, xml_md5, attach, prefer=stem,
+                                       dirs=dirs)
+        if not src:
+            # The file's month can differ from the message month; the talker's
+            # own top dir is small (~30 months, a few hundred files each).
+            for other in months_for(top_hash):
+                if other == month:
+                    continue
+                src = _image_in_dir(top_dir / other / "Img", stem, listing)
+                if src:
+                    break
+        if not src and xml_md5:
+            src = _hardlink_image_path(store, xml_md5, attach, dirs=dirs)
+        if src:
+            base = _image_base_stem(os.path.splitext(os.path.basename(src))[0]).lower()
+            if base != stem:
+                aliases[stem] = base
+            add_pending(src, base)
+        else:
+            unresolved.add(stem)
+    return md5s, pending, unresolved, aliases
+
+
+def prepare_target_images(store, work: Path, account: Path, msgs, talker: str = ""):
+    """Decrypt only the image md5s referenced by these messages.
+
+    Direct resolution handles the common case (plain image in the talker's
+    top dir or an image hardlink row) and decrypts only what is missing.
+    Unresolved plain-image md5s are handed to the month-scoped generic scan
+    (non-standard layouts); forwarded-record images are not scanned across
+    the whole attach tree because they are almost never stored locally.
+    Returns image_md5 -> decrypted stem aliases for resolve_media.
+    """
     attach = account / "msg" / "attach"
     if not attach.is_dir():
-        return
+        return {}
+    aliases = {}
     try:
         v2 = _v2_decode()
         wxid = store.self_info().get("wxid") or v2.clean_account_id(account.name)
-        prepare_images(str(attach), str(work / "_images"), wxid, v2.find_codes(),
-                       only_md5s=md5s, months=message_months(msgs),
-                       any_month_md5s=any_month_md5s)
-        # `prepare_images` writes WXGF/H.265 payloads as .hevc. Convert them to
+        md5s, pending, unresolved, aliases = _prepare_direct_images(
+            store, work, account, talker, msgs)
+        if not md5s:
+            return aliases
+        if pending:
+            decrypt_images = None
+            try:
+                from vendor.wechat42.media import decrypt_images as decrypt_images_impl
+                decrypt_images = decrypt_images_impl
+            except Exception:  # noqa: BLE001
+                decrypt_images = None
+            if decrypt_images is not None:
+                decrypt_images(pending, str(attach), wxid, v2.find_codes())
+            else:  # pragma: no cover - vendor module always ships decrypt_images
+                prepare_images(str(attach), str(work / "_images"), wxid, v2.find_codes(),
+                               only_md5s=md5s, months=message_months(msgs))
+        if unresolved and prepare_images:
+            # Only plain-image stems can live in a non-standard attach layout;
+            # record md5s that hardlink.db did not link are genuinely absent.
+            plain_stems = {
+                str(item.get("image_md5") or "").lower()
+                for item in msgs if item.get("kind") == "image"
+            }
+            fallback = {md5 for md5 in unresolved if md5 in plain_stems}
+            if fallback:
+                prepare_images(str(attach), str(work / "_images"), wxid, v2.find_codes(),
+                               only_md5s=fallback, months=message_months(msgs))
+        # `decrypt_images` writes WXGF/H.265 payloads as .hevc. Convert them to
         # JPEG so the normal image index can find and copy them.
-        if prepare_wxam:
+        if prepare_wxam and pending:
             ffmpeg = resolve_ffmpeg() if resolve_ffmpeg else "ffmpeg"
             if ffmpeg:
                 prepare_wxam(str(work / "_images"), only_md5s=md5s,
@@ -326,6 +545,7 @@ def prepare_target_images(store, work: Path, account: Path, msgs):
         store._image_index = None
     except Exception as exc:  # noqa: BLE001
         print(f"! [NATIVE_IMAGE_DECRYPT_FAILED] {exc}；图片将标记缺失", file=sys.stderr)
+    return aliases
 
 
 def prepare_target_voices(store, work: Path, target: str, msgs):
@@ -673,7 +893,8 @@ def copy_asset(source: str, target_dir: Path, name: str):
     return target
 
 
-def write_assets(store, msgs, output: Path, talker: str, account: Path, work: Path):
+def write_assets(store, msgs, output: Path, talker: str, account: Path, work: Path,
+                 files=None):
     assets_name = f"{talker}_assets"
     assets = output / assets_name
     manifest = {
@@ -681,7 +902,8 @@ def write_assets(store, msgs, output: Path, talker: str, account: Path, work: Pa
         "messages": {},
         "documents": {"written": 0, "copied": 0, "unavailable": 0},
     }
-    files = file_index(work, account)
+    if files is None:
+        files = file_index(work, account)
     v2_codes = None
     wxid = _v2_decode().clean_account_id(account.name)
     images_dir = assets / "images"
@@ -1007,8 +1229,11 @@ def cmd_export(args):
         return 1
     if args.media:
         prepare_target_voices(store, work, args.talker, msgs)
-        prepare_target_images(store, work, account, msgs)
-        msgs = store.messages(args.talker, since=since, until=until, limit=limit)
+        image_aliases = prepare_target_images(store, work, account, msgs, args.talker)
+        # Media paths on the already-parsed messages are empty on a cold cache
+        # (images/voices were decrypted after messages() ran). Refresh them
+        # in place instead of re-reading and re-parsing every row.
+        store.resolve_media(msgs, args.talker, image_aliases=image_aliases)
     # The file index maps attachment basenames -> local docs. Only pay for it
     # when this export actually has file messages or forwarded records. Note
     # forwarded *images/videos* also need it (annotate_record_media resolves
@@ -1045,7 +1270,8 @@ def cmd_export(args):
         "count": len(rows),
     }
     if args.media:
-        result["media"] = write_assets(store, msgs, output, args.talker, account, work)
+        result["media"] = write_assets(store, msgs, output, args.talker, account, work,
+                                       files=files)
     print(json.dumps(result, ensure_ascii=False))
     return 0
 

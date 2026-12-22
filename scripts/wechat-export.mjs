@@ -85,7 +85,7 @@ import {
   writeText,
 } from './lib/media.mjs'
 
-const SKILL_VERSION = '1.15.0'
+const SKILL_VERSION = '1.16.0'
 
 const ALL_TYPES = [
   'text', 'image', 'file', 'video', 'voice', 'emoji',
@@ -335,10 +335,17 @@ function videoIndexWithCache(config, videoRoots) {
 
 async function runCheck(opts) {
   const ctx = resolveWeFlow(opts.weflow)
-  const nativeInfo = isNativeWeflow(ctx) ? getNativeInfo(ctx, { sessionsLimit: 0 }) : null
+  const config = readWeFlowConfig(opts.weflowConfig)
+  const nativeInfo = isNativeWeflow(ctx)
+    ? getNativeInfo(ctx, {
+      sessionsLimit: 0,
+      workDir: config.workDir,
+      accountRoot: config.accountRoot,
+      venvPython: config.venvPython,
+    })
+    : null
   const version = nativeInfo?.version || getVersion(ctx)
   const check = nativeInfo?.check || checkEnvironment(ctx)
-  const config = readWeFlowConfig(opts.weflowConfig)
   const roots = deriveWeChatRoots(config, {
     explicitRoots: opts.videoRoot || [],
     checkDataDirs: check?.wechatClient?.dataDirs || [],
@@ -631,10 +638,18 @@ async function runList(opts) {
   const ctx = resolveWeFlow(opts.weflow)
   let sessions = null
   let contacts = []
-  // Native backend: one `info` process returns check + sessions (+ contacts)
-  // instead of spawning check, sessions and contacts separately (~0.4 s each).
+  // Native backend: one `info` query returns check + sessions (+ contacts)
+  // instead of spawning check, sessions and contacts separately (~0.4 s each);
+  // with the bundled backend it is answered in-process via node:sqlite.
+  const config = isNativeWeflow(ctx) ? readWeFlowConfig(opts.weflowConfig) : null
   const nativeInfo = isNativeWeflow(ctx)
-    ? getNativeInfo(ctx, { sessionsLimit: 1000, withContacts: Boolean(opts.listContacts) })
+    ? getNativeInfo(ctx, {
+      sessionsLimit: 1000,
+      withContacts: Boolean(opts.listContacts),
+      workDir: config.workDir,
+      accountRoot: config.accountRoot,
+      venvPython: config.venvPython,
+    })
     : null
   if (nativeInfo) {
     checkReadiness(nativeInfo.check)
@@ -1169,8 +1184,15 @@ async function runExport(opts) {
   let check = null
   let sessions = null
   let contacts = []
+  const config = readWeFlowConfig(opts.weflowConfig)
   const nativeInfo = isNativeWeflow(ctx)
-    ? getNativeInfo(ctx, { sessionsLimit: 1000, withContacts: true })
+    ? getNativeInfo(ctx, {
+      sessionsLimit: 1000,
+      withContacts: true,
+      workDir: config.workDir,
+      accountRoot: config.accountRoot,
+      venvPython: config.venvPython,
+    })
     : null
   if (nativeInfo) {
     weflowVersion = nativeInfo.version || null
@@ -1241,7 +1263,6 @@ async function runExport(opts) {
   const pool = buildTargetPool(sessions, contacts, opts)
   const targets = resolveTargets(opts, pool, warnings)
 
-  const config = readWeFlowConfig(opts.weflowConfig)
   // Roots derived from the real config protect the source data. Explicit
   // --video-root paths are allowed to be broader (a parent folder, a mounted
   // drive) and must not make the default output directory look "inside".
@@ -1321,6 +1342,13 @@ async function runExport(opts) {
   // V2 videos are decoded; otherwise the bundle only sees encrypted bytes.
   const inlineMedia = !mediaEnabled && (videoRequested || voiceRequested || emojiRequested)
     && !mediaMap && opts.mediaStrategy !== 'none'
+  // Native single pass: the bundled backend's `export json --media` writes
+  // the message JSON and extracts images/files/videos/voice/stickers in one
+  // process, so `auto` does not need a second `export` run. `day` (forced
+  // per-day loop) / `full` (whole history) and external weflow-cli keep the
+  // separate extraction step below.
+  const singlePassMedia = mediaEnabled && pyReady && isNativeWeflow(ctx)
+    && opts.mediaStrategy === 'auto' && !opts.fullImages && !mediaMap
   const existingManifest = opts.incremental ? await readTopManifest(outputDir) : null
   const previousBundles = Array.isArray(existingManifest?.bundles)
     ? existingManifest.bundles.filter((entry) => entry?.target?.id && entry?.dir)
@@ -1378,7 +1406,7 @@ async function runExport(opts) {
         fromArg: targetTime.fromArg,
         toArg: targetTime.toArg,
         limit: opts.limit,
-        media: inlineMedia,
+        media: inlineMedia || singlePassMedia,
         timeoutMs: opts.timeoutMinutes * 60_000,
       })
 
@@ -1422,6 +1450,16 @@ async function runExport(opts) {
         mediaState.performed = true
         mediaState.skipped = false
         mediaState.strategyUsed = 'inline-native'
+      } else if (singlePassMedia) {
+        // `export json --media` already extracted every asset into rawDir;
+        // there is no second process. A failed/empty JSON export extracted
+        // nothing, so mirror the `none` outcome of the separate pass.
+        const extracted = jsonResult?.success === true
+        mediaState.performed = true
+        mediaState.skipped = false
+        mediaState.strategyUsed = extracted ? 'single-pass' : 'none'
+        mediaState.runs = extracted ? 1 : 0
+        mediaState.completed = extracted ? 1 : 0
       } else if (mediaEnabled && pyReady) {
         const media = await extractMediaForTarget({
           ctx,

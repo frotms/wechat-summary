@@ -159,7 +159,7 @@ test('legacy weflow keeps the per-day media loop', () => {
   }
 })
 
-test('native shim extracts the whole media range in one run', () => {
+test('native shim extracts media in the same export call (single pass)', () => {
   const ws = makeWorkspace()
   const log = join(ws.root, 'weflow.log')
   try {
@@ -177,18 +177,59 @@ test('native shim extracts the whole media range in one run', () => {
     ], { FAKE_WEFLOW_FIXTURE: fixturePath, FAKE_WEFLOW_LOG: log })
     assert.equal(res.status, 0, res.stderr)
     assert.ok(res.json, res.stdout)
-    const mediaCalls = readLog(log).filter((args) => args[0] === 'export' && args.includes('--media'))
-    assert.equal(mediaCalls.length, 1)
-    const args = mediaCalls[0]
+    // Exactly one export process: JSON + `--media` together, no second pass.
+    const calls = readLog(log).filter((args) => args[0] === 'export')
+    assert.equal(calls.length, 1)
+    const args = calls[0]
+    assert.ok(args.includes('--media'))
     assert.equal(args[args.indexOf('--from') + 1], '2026-01-05')
     assert.equal(args[args.indexOf('--to') + 1], '2026-01-06')
     assert.equal(args.includes('--date'), false)
 
     const bundleDir = join(ws.outDir, res.json.bundles[0].dir)
     const manifest = JSON.parse(readFileSync(join(bundleDir, 'manifest.json'), 'utf8'))
-    assert.equal(manifest.source.mediaExtraction.strategyUsed, 'range')
+    assert.equal(manifest.source.mediaExtraction.strategyUsed, 'single-pass')
     assert.equal(manifest.source.mediaExtraction.runs, 1)
     assert.equal(manifest.source.mediaExtraction.completed, 1)
+    assert.equal(manifest.stats.media.images.found, 2)
+    assert.equal(manifest.stats.media.files.found, 1)
+    assert.equal(existsSync(join(bundleDir, 'raw', '_asset-runs')), false)
+  } finally {
+    ws.cleanup()
+  }
+})
+
+test('native shim with --full-images falls back to the separate range pass', () => {
+  const ws = makeWorkspace()
+  const log = join(ws.root, 'weflow.log')
+  try {
+    const shim = makeNativeCopy(ws)
+    const fixturePath = fixtureWithTwoMediaDays(ws)
+    const res = run(ws, [
+      '--weflow', shim,
+      '--weflow-config', ws.configPath,
+      '--video-root', ws.accountRoot,
+      '--output', ws.outDir,
+      '--json',
+      '--target', '项目群',
+      '--from', '2026-01-05', '--to', '2026-01-06',
+      '--types', 'all',
+      '--full-images',
+    ], { FAKE_WEFLOW_FIXTURE: fixturePath, FAKE_WEFLOW_LOG: log })
+    assert.equal(res.status, 0, res.stderr)
+    assert.ok(res.json, res.stdout)
+    const calls = readLog(log).filter((args) => args[0] === 'export')
+    assert.equal(calls.length, 2)
+    const plain = calls.find((args) => !args.includes('--media'))
+    const media = calls.find((args) => args.includes('--media'))
+    assert.ok(plain && media)
+    assert.ok(media.includes('--full-images'))
+    assert.equal(media[media.indexOf('--from') + 1], '2026-01-05')
+    assert.equal(media[media.indexOf('--to') + 1], '2026-01-06')
+
+    const bundleDir = join(ws.outDir, res.json.bundles[0].dir)
+    const manifest = JSON.parse(readFileSync(join(bundleDir, 'manifest.json'), 'utf8'))
+    assert.equal(manifest.source.mediaExtraction.strategyUsed, 'range')
     assert.equal(manifest.stats.media.images.found, 2)
     assert.equal(manifest.stats.media.files.found, 1)
     assert.ok(existsSync(join(bundleDir, 'raw', '_asset-runs', 'range-2026-01-05_2026-01-06')))

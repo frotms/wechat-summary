@@ -535,7 +535,7 @@ node scripts/wechat41-export.mjs audit --output "<导出目录>" --deep
 
 | 策略 | 行为 | 适用 |
 | --- | --- | --- |
-| `auto`（默认） | 原生后端：一次抽取 `[首个媒体日, 末个媒体日]` 区间（`strategyUsed=range`）；外部 weflow-cli：有图片/文件的日期 ≤31 天逐日，更多一次全量 | 大多数情况 |
+| `auto`（默认） | 原生后端：`export json --media` 一次完成消息与媒体抽取（`strategyUsed=single-pass`），不再有第二个进程；加 `--full-images` 时退回独立区间抽取（`range`）；外部 weflow-cli：有图片/文件的日期 ≤31 天逐日，更多一次全量 | 大多数情况 |
 | `day` | 按有媒体的日期逐日抽取 | 范围宽但媒体分散，愿意多跑几次；原生后端对照排查 |
 | `full` | 一次抽取该会话全部历史媒体 | 要完整备份整个会话 |
 | `none` | 不抽取图片/文件；文字和视频仍可导出 | 只要文字、或 Python 不可用 |

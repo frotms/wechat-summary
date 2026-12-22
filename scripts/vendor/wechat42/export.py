@@ -25,6 +25,12 @@ TYPE_NAMES = {
     10000: 'system', 10002: 'system',
 }
 
+_HARDLINK_TABLES = {
+    'image': 'image_hardlink_info_v4',
+    'video': 'video_hardlink_info_v4',
+    'file': 'file_hardlink_info_v4',
+}
+
 _zstd = None
 
 
@@ -70,12 +76,21 @@ class ChatStore:
         self._image_index = None
         self._video_index = None
         self._table_map = None
-        self._hardlink_names = None
+        self._contacts = None
+        self._self_info = None
+        # (table, md5) -> [(file_name, dir1, dir2), ...] from hardlink.db
+        self._hardlink_rows = {}
+        self._hardlink_dirs = None
 
     # ---------- 基础信息 ----------
     def contacts(self):
+        # One contact.db read per process: messages()/sessions() used to
+        # reopen and re-read the whole table for every call.
+        if self._contacts is not None:
+            return self._contacts
         out = {}
         if not os.path.exists(self.contact_db):
+            self._contacts = out
             return out
         c = sqlite3.connect(self.contact_db)
         try:
@@ -84,12 +99,16 @@ class ChatStore:
                 out[username] = remark or nick or username
         finally:
             c.close()
+        self._contacts = out
         return out
 
     def self_info(self):
+        if self._self_info is not None:
+            return dict(self._self_info)
         info = {'wxid': self.my_wxid, 'nickname': ''}
         if not os.path.exists(self.contact_db):
-            return info
+            self._self_info = info
+            return dict(info)
         row = None
         try:
             c = sqlite3.connect(self.contact_db)
@@ -108,7 +127,8 @@ class ChatStore:
             name = self.contacts().get(self.my_wxid, '')
             if name:
                 info['nickname'] = name
-        return info
+        self._self_info = info
+        return dict(info)
 
     def sessions(self):
         if not os.path.exists(self.session_db):
@@ -197,57 +217,128 @@ class ChatStore:
     def _find_image(self, md5):
         return self.image_index().get((md5 or '').lower())
 
+    def hardlink_dirs(self):
+        """rowid -> 目录名（会话 top 哈希 / YYYY-MM），来自 hardlink.db `dir2id`"""
+        if self._hardlink_dirs is not None:
+            return self._hardlink_dirs
+        out = {}
+        if os.path.exists(self.hardlink_db):
+            try:
+                c = sqlite3.connect(self.hardlink_db)
+                try:
+                    for rowid, name in c.execute('select rowid, username from dir2id'):
+                        if name:
+                            out[rowid] = name
+                finally:
+                    c.close()
+            except sqlite3.Error:
+                out = {}
+        self._hardlink_dirs = out
+        return out
+
+    def prefetch_hardlink(self, md5s, kind='image', chunk=400):
+        """批量读取 hardlink 行（`md5 in (...)`），按 md5 缓存。
+
+        hardlink.db 的 `md5` 列没有索引，逐条 `where md5=?` 每次都扫全表
+        （图片表 14 万行，约 0.03 s/条）；批量查询只需要几次扫描。
+        """
+        table = _HARDLINK_TABLES.get(kind)
+        if not table or not md5s:
+            return
+        todo = []
+        seen = set()
+        for md5 in md5s:
+            md5 = (md5 or '').lower()
+            if not md5 or md5 in seen:
+                continue
+            seen.add(md5)
+            if (table, md5) not in self._hardlink_rows:
+                todo.append(md5)
+        if not todo:
+            return
+        if not os.path.exists(self.hardlink_db):
+            for md5 in todo:
+                self._hardlink_rows[(table, md5)] = []
+            return
+        try:
+            c = sqlite3.connect(self.hardlink_db)
+            try:
+                for i in range(0, len(todo), chunk):
+                    part = todo[i:i + chunk]
+                    marks = ','.join('?' * len(part))
+                    try:
+                        rows = c.execute(
+                            f'select md5, file_name, dir1, dir2 from "{table}" '
+                            f'where md5 in ({marks})', part).fetchall()
+                    except sqlite3.Error:
+                        continue
+                    for row_md5, name, d1, d2 in rows:
+                        self._hardlink_rows.setdefault(
+                            (table, (row_md5 or '').lower()), []).append(
+                                (name or '', d1, d2))
+            finally:
+                c.close()
+        except sqlite3.Error:
+            pass
+        for md5 in todo:
+            self._hardlink_rows.setdefault((table, md5), [])
+
+    def hardlink_rows(self, md5, kind='image'):
+        """消息 md5 对应的 hardlink 行 [(file_name, dir1, dir2), ...]"""
+        table = _HARDLINK_TABLES.get(kind)
+        md5 = (md5 or '').lower()
+        if not table or not md5:
+            return []
+        key = (table, md5)
+        if key not in self._hardlink_rows:
+            self.prefetch_hardlink([md5], kind)
+        return self._hardlink_rows.get(key, [])
+
+    def find_linked_image(self, md5):
+        """Find the local image for a forwarded-record message md5.
+
+        A hardlink md5 can map to several cached files, and the first row is
+        not always the one that exists locally; return the first stem that
+        the image index knows, then fall back to the md5 itself.
+        """
+        md5 = (md5 or '').lower()
+        if not md5:
+            return ''
+        for name, _d1, _d2 in self.hardlink_rows(md5, 'image'):
+            if not (name or '').lower().endswith('.dat'):
+                continue
+            stem = os.path.splitext(name)[0]
+            if stem[-2:].lower() in ('_h', '_t'):
+                stem = stem[:-2]
+            path = self._find_image(stem)
+            if path:
+                return path
+        return self._find_image(md5) or ''
+
     def hardlink_stem(self, md5, kind='image'):
         """消息里的 md5 -> 本地素材文件名（不含扩展名）
 
         转发聊天记录里的图片/视频使用消息 md5，而本地缓存文件名是另一串
         哈希，必须经 hardlink.db 映射才能定位。
         """
-        md5 = (md5 or '').lower()
-        if not md5:
-            return ''
-        table = {'image': 'image_hardlink_info_v4',
-                 'video': 'video_hardlink_info_v4',
-                 'file': 'file_hardlink_info_v4'}.get(kind)
+        table = _HARDLINK_TABLES.get(kind)
         if not table:
             return ''
-        if self._hardlink_names is None:
-            self._hardlink_names = {}
-            if os.path.exists(self.hardlink_db):
-                try:
-                    c = sqlite3.connect(self.hardlink_db)
-                    try:
-                        for tbl in ('image_hardlink_info_v4',
-                                    'video_hardlink_info_v4',
-                                    'file_hardlink_info_v4'):
-                            try:
-                                rows = c.execute(
-                                    f'select md5, file_name from "{tbl}"').fetchall()
-                            except sqlite3.Error:
-                                continue
-                            for msg_md5, name in rows:
-                                if not msg_md5 or not name:
-                                    continue
-                                # 图片/视频只取真实缓存文件名（部分行是内部 id）
-                                low = name.lower()
-                                if tbl == 'image_hardlink_info_v4' and not low.endswith('.dat'):
-                                    continue
-                                if tbl == 'video_hardlink_info_v4' and not low.endswith('.mp4'):
-                                    continue
-                                self._hardlink_names.setdefault(
-                                    (tbl, msg_md5.lower()), name)
-                    finally:
-                        c.close()
-                except sqlite3.Error:
-                    pass
-        name = self._hardlink_names.get((table, md5), '')
-        if not name:
-            return ''
-        stem = os.path.splitext(name)[0]
-        # 本地图片可能有 _h/_t 缩略/高清后缀，索引统一为无后缀名
-        if stem[-2:].lower() in ('_h', '_t'):
-            stem = stem[:-2]
-        return stem
+        for name, _d1, _d2 in self.hardlink_rows(md5, kind):
+            low = (name or '').lower()
+            if not low:
+                continue
+            # 图片/视频只取真实缓存文件名（部分行是内部 id）
+            if table == 'image_hardlink_info_v4' and not low.endswith('.dat'):
+                continue
+            if table == 'video_hardlink_info_v4' and not low.endswith('.mp4'):
+                continue
+            stem = os.path.splitext(name)[0]
+            # 本地图片可能有 _h/_t 缩略/高清后缀，索引统一为无后缀名
+            if stem[-2:].lower() in ('_h', '_t'):
+                stem = stem[:-2]
+            return stem
+        return ''
 
     def video_index(self):
         if self._video_index is None:
@@ -319,10 +410,76 @@ class ChatStore:
             rows = c.execute(sql, params).fetchall()
         finally:
             c.close()
+        # Forwarded chat records resolve their image md5s through
+        # hardlink.db while parsing; batch-prefetch them so each md5 is not a
+        # separate full-table scan.
+        record_md5s = set()
+        for row in rows:
+            base, _sub = split_local_type(row[2])
+            if base != 49:
+                continue
+            raw = dec(row[5])
+            if 'md5' in raw:
+                record_md5s.update(m.lower() for m in re.findall(r'[0-9a-fA-F]{32}', raw))
+        if record_md5s:
+            self.prefetch_hardlink(record_md5s, 'image')
         contacts = self.contacts()
         out = [self._parse(username, names, contacts, r) for r in rows]
         out.reverse()
         return out
+
+    def resolve_media(self, msgs, chat, image_aliases=None):
+        """Re-resolve media paths on already-parsed messages.
+
+        `messages()` runs before images/voices are decrypted, so its media
+        paths are empty on a cold cache. Calling `messages()` again after
+        `prepare_*` re-reads and re-parses every row (~0.4 s for a long
+        chat); this only refreshes the media fields in place.
+
+        image_aliases maps a message's cache stem (`image_md5`) to the stem
+        of the file that was actually decrypted when the two differ (a
+        hardlink md5 can point at several cached files).
+        """
+        aliases = image_aliases or {}
+        for item in msgs:
+            kind = item.get('kind')
+            content = item.get('content') or {}
+            base, _sub = split_local_type(item.get('local_type'))
+            if kind == 'chat_history':
+                for rec in content.get('records') or []:
+                    md5 = rec.get('md5') or rec.get('thumb_md5')
+                    if rec.get('kind') == 'video':
+                        rec['media'] = self._find_video(md5) or ''
+                        rec['video_md5'] = md5 or ''
+                    elif rec.get('kind') == 'image':
+                        rec['media'] = self.find_linked_image(md5) or ''
+                        stem = self.hardlink_stem(md5, 'image') or (md5 or '')
+                        rec['image_md5'] = stem
+                    else:
+                        rec['media'] = rec.get('media') or ''
+            if base == 3 or kind == 'image':
+                md5 = item.get('image_md5') or ''
+                media = self._find_image(md5) or ''
+                if not media and md5:
+                    alias = aliases.get(md5.lower())
+                    if alias:
+                        media = self._find_image(alias) or ''
+                item['media'] = media
+            elif base == 34 or kind == 'voice':
+                item['media'] = self._find_voice(chat, item.get('local_id')) or ''
+            elif base == 43 or kind == 'video':
+                md5 = item.get('video_md5') or ''
+                media = self._find_video(md5) or ''
+                item['media'] = media
+                poster = ''
+                if media:
+                    stem = os.path.splitext(media)[0]
+                    for cand in (stem + '.jpg', stem + '_thumb.jpg'):
+                        if os.path.exists(cand):
+                            poster = cand
+                            break
+                item['poster'] = poster
+        return msgs
 
     def _parse(self, chat, names, contacts, row):
         local_id, server_id, ltype, sender_id, ctime, content_raw, packed = row
@@ -360,8 +517,8 @@ class ChatStore:
                     rec['media'] = self._find_video(md5) or ''
                     rec['video_md5'] = md5 or ''
                 elif rec.get('kind') == 'image':
+                    rec['media'] = self.find_linked_image(md5) or ''
                     stem = self.hardlink_stem(md5, 'image') or (md5 or '')
-                    rec['media'] = self._find_image(stem) or ''
                     rec['image_md5'] = stem
                 else:
                     rec['media'] = ''

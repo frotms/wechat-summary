@@ -25,10 +25,20 @@ from datetime import datetime
 
 
 def resolve_ffmpeg(ffmpeg='ffmpeg') -> str:
-    """返回可执行的 ffmpeg 路径（支持绝对路径或 PATH）"""
+    """返回可执行的 ffmpeg 路径（支持绝对路径或 PATH，回退到 imageio-ffmpeg 内置二进制）"""
     if ffmpeg and os.path.isfile(ffmpeg):
         return ffmpeg
-    return shutil.which(ffmpeg or 'ffmpeg') or ''
+    found = shutil.which(ffmpeg or 'ffmpeg')
+    if found:
+        return found
+    try:
+        import imageio_ffmpeg
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+        if exe and os.path.isfile(exe):
+            return exe
+    except Exception:
+        pass
+    return ''
 
 
 def file_md5(path: str, chunk: int = 8 * 1024 * 1024) -> str:
@@ -58,6 +68,9 @@ from Crypto.Util import Padding
 MAGIC_V2 = b'\x07\x08V2\x08\x07'
 IMAGE_EXTS = ('.jpg', '.png', '.webp', '.gif')
 CHUNK_FILES = 500
+# Below this many pending images, decrypt in-process instead of paying the
+# ProcessPoolExecutor start-up cost on Windows.
+INPROCESS_IMAGE_LIMIT = 24
 
 
 # ---------------------------------------------------------------- 工具
@@ -642,6 +655,45 @@ def _plan_voices(media_db, voices_dir, only_messages=None):
     return pending, skipped
 
 
+def decrypt_images(pending, attach_dir, wxid, codes, workers=None, progress=None):
+    """Decrypt explicit [(src, outdir)] image pairs.
+
+    The key is derived from one of the pending files (no directory walk).
+    Small batches run in-process: spawning a ProcessPoolExecutor costs
+    ~0.15-0.3 s on Windows, which dominates a handful of images.
+    """
+    workers = workers or default_workers()
+    progress = progress or (lambda p, m='': None)
+    if not pending:
+        return {'total': 0, 'ok': 0, 'skipped': 0, 'failed': 0, 'formats': {}}
+    derived = derive_image_key(
+        attach_dir, wxid, codes, candidates=[src for src, _ in pending])
+    if not derived:
+        raise RuntimeError('无法推导图片密钥（kvcomm code 未找到或版本不匹配）')
+    _, aes_key, xor_key = derived
+    ok = fail = 0
+    formats = {}
+    if len(pending) < INPROCESS_IMAGE_LIMIT:
+        o, fa, fm = _image_batch_worker((pending, aes_key, xor_key))
+        ok += o
+        fail += fa
+        for k, v in fm.items():
+            formats[k] = formats.get(k, 0) + v
+    else:
+        tasks = [(c, aes_key, xor_key) for c in _chunks(pending, CHUNK_FILES)]
+        with ProcessPoolExecutor(max_workers=workers) as ex:
+            futs = [ex.submit(_image_batch_worker, t) for t in tasks]
+            for i, f in enumerate(as_completed(futs), 1):
+                o, fa, fm = f.result()
+                ok += o
+                fail += fa
+                for k, v in fm.items():
+                    formats[k] = formats.get(k, 0) + v
+                progress(i / len(tasks), f'图片 {ok + fail}/{len(pending)}')
+    return {'total': len(pending), 'ok': ok, 'skipped': 0, 'failed': fail,
+            'formats': formats}
+
+
 def prepare_images(attach_dir, images_dir, wxid, codes, workers=None,
                    only_md5s=None, progress=None, months=None,
                    any_month_md5s=None):
@@ -655,28 +707,13 @@ def prepare_images(attach_dir, images_dir, wxid, codes, workers=None,
         progress(1, f'图片完成 0，跳过 {skipped}，失败 0')
         return {'total': skipped, 'ok': 0, 'skipped': skipped, 'failed': 0,
                 'formats': {}}
-    derived = derive_image_key(
-        attach_dir, wxid, codes, candidates=[src for src, _ in pending])
-    if not derived:
-        raise RuntimeError('无法推导图片密钥（kvcomm code 未找到或版本不匹配）')
-    _, aes_key, xor_key = derived
     progress(0, f'图片待解密 {len(pending)}，已跳过 {skipped}')
-    tasks = [(c, aes_key, xor_key) for c in _chunks(pending, CHUNK_FILES)]
-    ok = fail = 0
-    formats = {}
-    if tasks:
-        with ProcessPoolExecutor(max_workers=workers) as ex:
-            futs = [ex.submit(_image_batch_worker, t) for t in tasks]
-            for i, f in enumerate(as_completed(futs), 1):
-                o, fa, fm = f.result()
-                ok += o
-                fail += fa
-                for k, v in fm.items():
-                    formats[k] = formats.get(k, 0) + v
-                progress(i / len(tasks), f'图片 {ok + fail}/{len(pending)}')
-    progress(1, f'图片完成 {ok}，跳过 {skipped}，失败 {fail}')
-    return {'total': len(pending) + skipped, 'ok': ok,
-            'skipped': skipped, 'failed': fail, 'formats': formats}
+    result = decrypt_images(pending, attach_dir, wxid, codes,
+                            workers=workers, progress=progress)
+    result['total'] = len(pending) + skipped
+    result['skipped'] = skipped
+    progress(1, f'图片完成 {result["ok"]}，跳过 {skipped}，失败 {result["failed"]}')
+    return result
 
 
 def prepare_wxam(images_dir, workers=None, only_md5s=None, progress=None,
@@ -686,16 +723,19 @@ def prepare_wxam(images_dir, workers=None, only_md5s=None, progress=None,
     progress = progress or (lambda p, m='': None)
     pending, skipped = _plan_wxam(images_dir, only_md5s)
     progress(0, f'WxAM 待转换 {len(pending)}，已跳过 {skipped}')
-    tasks = list(_chunks(pending, max(50, CHUNK_FILES // 4)))
     ok = fail = 0
-    if tasks:
-        with ProcessPoolExecutor(max_workers=workers) as ex:
-            futs = [ex.submit(_wxam_batch_worker, t, ffmpeg) for t in tasks]
-            for i, f in enumerate(as_completed(futs), 1):
-                o, fa = f.result()
-                ok += o
-                fail += fa
-                progress(i / len(tasks), f'WxAM {ok + fail}/{len(pending)}')
+    if pending:
+        if len(pending) < INPROCESS_IMAGE_LIMIT:
+            ok, fail = _wxam_batch_worker(pending, ffmpeg)
+        else:
+            tasks = list(_chunks(pending, max(50, CHUNK_FILES // 4)))
+            with ProcessPoolExecutor(max_workers=workers) as ex:
+                futs = [ex.submit(_wxam_batch_worker, t, ffmpeg) for t in tasks]
+                for i, f in enumerate(as_completed(futs), 1):
+                    o, fa = f.result()
+                    ok += o
+                    fail += fa
+                    progress(i / len(tasks), f'WxAM {ok + fail}/{len(pending)}')
     progress(1, f'WxAM 完成 {ok}，跳过 {skipped}，失败 {fail}')
     return {'total': len(pending) + skipped, 'ok': ok,
             'skipped': skipped, 'failed': fail}

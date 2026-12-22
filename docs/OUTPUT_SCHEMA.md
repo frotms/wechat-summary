@@ -44,7 +44,7 @@
 - `schema`: `wechat-export-bundle/v1`
 - `messageSchema`: `wechat-export-message/v1`
 - `target`, `query`, `stats`, `media`, `warnings`、`source.mediaExtraction`、`source.revokes`
-  - `source.mediaExtraction.strategyUsed`：`none` / `day` / `range`（原生后端一次覆盖整个媒体区间）/ `full` / `inline-native`（仅视频/语音/表情的 native `--media`）
+  - `source.mediaExtraction.strategyUsed`：`none` / `single-pass`（原生后端 `auto`：`export json --media` 一次完成消息与媒体抽取）/ `day` / `range`（原生后端 `--full-images` 或外部参数下的独立区间抽取）/ `full` / `inline-native`（仅视频/语音/表情的 native `--media`）
   - `source.mediaExtraction.runs` / `completed`：实际调用次数与成功次数
 - `redaction`: `{mode}`（启用 `--redact` 时）
 - `incremental`: 增量计数（启用 `--incremental` 时）

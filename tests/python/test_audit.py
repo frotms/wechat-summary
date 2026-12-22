@@ -113,6 +113,47 @@ class AuditTest(unittest.TestCase):
             self.assertTrue(result["checks"]["sourceMatchesRaw"])
             self.assertTrue(result["complete"])
 
+    def test_rotated_shard_with_same_table_uses_newest_shard(self):
+        # WeChat 4.2 rotation can leave the same Msg_* table name in an older
+        # and a newer shard; the recent rows live in the newer one
+        # (message_5.db sorts after message_0.db).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = "123@chatroom"
+            rows = [(1, 1, DAY + 10), (2, 3, DAY + 20)]
+            exported = [
+                {"id": "1:%d" % (DAY + 10), "timestamp": DAY + 10, "media": {}},
+                {"id": "2:%d" % (DAY + 20), "timestamp": DAY + 20, "media": {}},
+            ]
+            output, bundle_dir, query, target_obj = self.make_export(root, target, rows, exported)
+            table = "Msg_" + hashlib.md5(target.encode()).hexdigest()
+            # Older shard keeps one stale row; the rotated newer shard has the
+            # full recent rows.
+            old = root / "work" / "message" / "message_0.db"
+            conn = sqlite3.connect(old)
+            conn.execute(f'delete from "{table}" where local_id != 1')
+            conn.commit()
+            conn.close()
+            new = root / "work" / "message" / "message_5.db"
+            conn = sqlite3.connect(new)
+            conn.execute(
+                f'create table "{table}" (local_id integer, server_id text, '
+                "local_type integer, create_time integer)")
+            conn.executemany(
+                f'insert into "{table}" (local_id, server_id, local_type, create_time) '
+                "values (?, ?, ?, ?)",
+                [(local_id, "", local_type, create_time)
+                 for local_id, local_type, create_time in rows])
+            conn.commit()
+            conn.close()
+            audit._TABLE_SHARDS.clear()
+            result = audit.audit_bundle(
+                bundle_dir, {"target": target_obj, "stats": {"skippedByType": 0}},
+                query, {"kind": "work", "work_dir": str(root / "work")})
+            self.assertEqual(result["source"]["dbMessages"], 2)
+            self.assertTrue(result["checks"]["sourceMatchesRaw"])
+            self.assertTrue(result["complete"])
+
     def test_missing_exported_row_is_incomplete(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

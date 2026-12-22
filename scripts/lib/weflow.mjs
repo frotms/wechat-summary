@@ -1,8 +1,14 @@
 import { spawnSync } from 'node:child_process'
 import { existsSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { isAbsolute, join, resolve } from 'node:path'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { ExportError, PrereqError, UsageError } from './errors.mjs'
+import {
+  NATIVE_BACKEND_FILE,
+  NATIVE_VERSION,
+  localNativeInfo,
+  resolveNativePython,
+} from './native-info.mjs'
 
 const NODE_SCRIPT = /\.(?:cjs|mjs|js)$/i
 const SHELL_SCRIPT = /\.(?:cmd|bat)$/i
@@ -188,21 +194,51 @@ export function assertReadOnlyWeFlowArgs(args) {
 }
 
 /**
+ * Direct-spawn target for the bundled native backend: instead of
+ * node -> native-weflow.mjs -> python -> native-backend.py (two extra Node
+ * start-ups, ~0.5-0.8 s), run the venv interpreter on native-backend.py
+ * directly. Returns `{ version }` for `--version` (a constant the shim
+ * already answered itself), `{ command, prefix, env }` for a spawn, or null
+ * to keep the generic shim/weflow-cli path (fake shims, missing interpreter).
+ */
+export function nativeBackendTarget(ctx, args) {
+  if (!hasNativeBackend(ctx)) return null
+  if (args[0] === '--version' || args[0] === '-v') return { version: NATIVE_VERSION }
+  const python = resolveNativePython()
+  if (!python || !isFile(python)) return null
+  const env = { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' }
+  // Drop any host-injected PYTHONPATH (e.g. an IDE's sitecustomize shim): the
+  // backend only needs the venv + scripts dir, and foreign path hooks add
+  // ~0.2 s to every spawn.
+  delete env.PYTHONPATH
+  return {
+    command: python,
+    prefix: [join(dirname(ctx.display), NATIVE_BACKEND_FILE)],
+    env,
+  }
+}
+
+/**
  * Run weflow-cli. Returns stdout/stderr; throws on non-zero exit. Chat content
  * is never put into the error message (only stderr and a short status line).
  */
 export function runWeFlow(ctx, args, options = {}) {
   assertReadOnlyWeFlowArgs(args)
   const timeoutMs = options.timeoutMs ?? 30 * 60 * 1000
-  const shell = ctx.kind === 'shell' || ctx.kind === 'shellFile'
+  const native = nativeBackendTarget(ctx, args)
+  if (native?.version) return { stdout: `${native.version}\n`, stderr: '', status: 0 }
+  const direct = Boolean(native?.command)
+  const shell = !direct && (ctx.kind === 'shell' || ctx.kind === 'shellFile')
   const fullArgs = shell ? args.map(quoteShellArg) : args
-  const res = spawnSync(ctx.command, [...ctx.prefix, ...fullArgs], {
+  const command = direct ? native.command : ctx.command
+  const prefix = direct ? native.prefix : ctx.prefix
+  const res = spawnSync(command, [...prefix, ...fullArgs], {
     encoding: 'utf8',
     timeout: timeoutMs,
     maxBuffer: 256 * 1024 * 1024,
     windowsHide: true,
     shell,
-    env: {
+    env: native?.env || {
       ...process.env,
       PYTHONIOENCODING: 'utf-8',
       PYTHONUTF8: '1',
@@ -299,14 +335,35 @@ export function listContacts(ctx, limit = 5000) {
   return Array.isArray(data.contacts) ? data.contacts : []
 }
 
+/** True when the native shim's Python backend sits beside the shim script. */
+export function hasNativeBackend(ctx) {
+  return isNativeWeflow(ctx) && isFile(join(dirname(ctx.display), NATIVE_BACKEND_FILE))
+}
+
 /**
  * Native-only combined query: version + check + sessions (+ contacts) in one
  * process. Each native command pays ~0.4 s of Python startup, so an export
  * that spawned --version, check, sessions and contacts separately spent
  * ~1.8 s before touching any message. Returns null when the backend predates
  * `info` (the caller falls back to the individual commands).
+ *
+ * With the bundled native backend the same payload is read straight from the
+ * decrypted work/ SQLite databases with `node:sqlite` (~60-90 ms instead of
+ * ~0.7-1.0 s of Python startup); any gap returns null and the Python `info`
+ * spawn below stays the fallback.
  */
 export function getNativeInfo(ctx, options = {}) {
+  if (hasNativeBackend(ctx)) {
+    const local = localNativeInfo({
+      workDir: options.workDir,
+      accountRoot: options.accountRoot,
+      venvPython: options.venvPython,
+      sessionsLimit: options.sessionsLimit ?? 1000,
+      contactsLimit: options.contactsLimit ?? 5000,
+      withContacts: options.withContacts,
+    })
+    if (local && local.check && Array.isArray(local.sessions)) return local
+  }
   const args = [
     'info', '--json',
     '--sessions-limit', String(options.sessionsLimit ?? 1000),

@@ -1,14 +1,30 @@
 {
   "name": "wechat-export",
-  "version": "1.15.0",
+  "version": "1.16.0",
   "category": "other/wechat",
   "source": "自建",
   "status": "draft",
   "author": "chenxi liu",
   "license": "MIT",
   "createdAt": "2026-11-16",
-  "updatedAt": "2026-12-21",
+  "updatedAt": "2026-12-22",
   "changelog": [
+    {
+      "version": "1.16.0",
+      "date": "2026-12-22",
+      "author": "chenxi liu",
+      "changes": [
+        "原生导出单进程完成：默认 auto 把 --media 并入主 export json 调用（strategyUsed=single-pass），不再起第二次抽取子进程；--full-images 才走独立区间抽取（range）",
+        "图片定位改走 hardlink.db 索引（dir1/dir2 → attach/<top>/<YYYY-MM>/Img/<file>.dat），不再全量扫描 attach 目录；hardlink_stem 改为 md5 IN (...) 批量查询",
+        "导出解析后不再 re-run store.messages()：resolve_media 在已解析消息上刷新 media/poster/video_md5/image_md5",
+        "小批图片解密/转码进程内完成（<24 个），ffmpeg 回退 imageio-ffmpeg 内置二进制；缓存 contacts/self_info/hardlink 行/图片索引",
+        "查询类命令走 node:sqlite 读 work/session/session.db + work/contact/contact.db（--check/--list/--list-contacts/--dry-run 与导出启动），不再 spawn Python info（≈0.7–1.0 s → 30–60 ms）；Python 后端保留为回退",
+        "native 模式 runWeFlow 直接 spawn venv python native-backend.py（去掉 shim 的 Node 进程），--version 在 JS 内直接回答；外部/假 shim 路径不变",
+        "修复 audit：轮转后同名 Msg_* 表出现在新旧两个分片时取最新分片（与 ChatStore.table_map 一致），否则报 0 行",
+        "本机实测：单目标默认导出 3.2 s（含媒体 23 图/2 文件/4 视频）；单目标 --summary 2.4 s；--check 0.46 s、--list 0.23 s、--list-contacts 0.22 s",
+        "测试增至 105 项 Node + 94 项 Python"
+      ]
+    },
     {
       "version": "1.15.0",
       "date": "2026-12-21",

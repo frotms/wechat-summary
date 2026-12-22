@@ -65,7 +65,13 @@ _TABLE_SHARDS = {}
 
 
 def table_shard_map(work: Path):
-    """Cache Msg_* table -> shard path so each shard is opened once per run."""
+    """Cache Msg_* table -> shard path so each shard is opened once per run.
+
+    Rotation can leave the same Msg_* table name in an older and a newer
+    shard (`message_0.db`, `message_5.db`): the newer shard holds the recent
+    rows. Like ChatStore.table_map(), iterate sorted shards and let the later
+    shard win, otherwise the audit reads the stale copy and reports 0 rows.
+    """
     key = str(work)
     cached = _TABLE_SHARDS.get(key)
     if cached is not None:
@@ -79,7 +85,7 @@ def table_shard_map(work: Path):
         try:
             for (name,) in conn.execute(
                     "select name from sqlite_master where type='table' and name like 'Msg_%'"):
-                mapping.setdefault(name, shard)
+                mapping[name] = shard
         except sqlite3.Error:
             pass
         finally:

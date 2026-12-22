@@ -25,9 +25,24 @@ export function readWeFlowConfig(pathOverride) {
       // (never key material) lets the JS side reuse work/video_index.json
       // instead of walking msg/video again.
       workDir: typeof data.workDir === 'string' ? expandHome(data.workDir) : '',
+      // The account root (WeChat data dir, read-only) and the venv
+      // interpreter. Neither is secret; the JS fast path needs them to
+      // mirror native-backend.py's `info` payload without spawning Python.
+      accountRoot: typeof data.accountRoot === 'string' ? expandHome(data.accountRoot) : '',
+      venvPython: typeof data.venvPython === 'string' ? expandHome(data.venvPython) : '',
     }
   } catch {
-    return { path, exists: false, ntDbPath: '', dbPath: '', dbPath3x: '', wxid: '', workDir: '' }
+    return {
+      path,
+      exists: false,
+      ntDbPath: '',
+      dbPath: '',
+      dbPath3x: '',
+      wxid: '',
+      workDir: '',
+      accountRoot: '',
+      venvPython: '',
+    }
   }
 }
 
