@@ -1,6 +1,6 @@
 # 当前状态与待办
 
-> 版本：1.16.0（2026-12-22）
+> 版本：1.17.0（2026-12-22）
 > 分支：仅 `main`（feat 已于 2026-11-20 收口并删除；旧 main 见 tag `archive-main-python-4.1-2026-11-18`）
 > 验证环境：Windows 10 + 微信桌面版 4.2.0.13
 > 详细设计见 `DESIGN.md`；按优先级排列的待办见 `TODO.md`；已记录但暂不实现的需求见 `BACKLOG.md`。
@@ -24,12 +24,13 @@
 | 名片 | ✅ | 昵称/wxid 进入 `contact`；HTML 卡片、JSONL 可直接消费 |
 | 按时间/群/个人 | ✅ | `--from/--to/--date/--days`、`--group/--person`、`--all-*` |
 | V2 加密视频 | ✅ | `lib/v2_decode.py`，4.2 媒体映射自动尝试 |
-| 完整性校验 | ✅ | 数据库行数 = 原始 JSON = 导出 + 按类型跳过；`audit.json`；`audit --deep` 按 `local_id+server_id` 逐条对账 |
+| 完整性校验 | ✅ | 数据库行数 = 原始 JSON = 导出 + 按类型跳过；`audit.json`；`audit --deep` 按 `local_id+server_id` 逐条对账；导出后审计与 `audit` 子命令默认在 Node 进程内用 `node:sqlite` 完成（`lib/audit.mjs`，回退 `wechat-audit.py`） |
 | 只读硬约束 | ✅ | weflow-cli 命令白名单 + 输出路径保护；不写/不转发/不增删改 |
 | 4.2 后端 | ✅ | 内置 vendor（wechat-exporter MIT）+ sandbox；默认 `native-backend.py` 读取 `work/`，4.2 导出不再依赖 `weflow-cli`（`--legacy-weflow` 可回退） |
 | 4.2 key 缓存 | ✅ | `setup` 保存 `<baseDir>/keys.json`；后续优先缓存，无需微信进程；`clean --purge-keys` 删除 |
 | native 媒体 | ✅ | V2 视频解码 + 封面复制；types 含 image/file 时跳过冗余 media-map；`--with-media-map` 可强制；默认 `auto` 由主 `export json --media` 单进程完成（`single-pass`），图片走 hardlink 索引、解析后不再重读 `messages()`、小批解密进程内完成 |
-| native 缓存 | ✅ | 文件索引 TTL 600s（`WEFLOW_NATIVE_REFRESH_FILE_INDEX=1` 强制）；视频索引可刷新；`--refresh` 只重建 `work/`，不再强制重建索引；表情 seed 样本校验/重探 |
+| native 缓存 | ✅ | 文件索引 TTL 600s（`WEFLOW_NATIVE_REFRESH_FILE_INDEX=1` 强制）；视频索引可刷新；`--refresh` 只重建 `work/`，不再强制重建索引；表情 seed 用已缓存的消息表情做探针（不再触发 `find_sticker_seed` 全量扫描）；`ffmpeg_exe()` 结果缓存 |
+| native 批量导出 | ✅ | `native-backend.py export-many` 单进程循环所有目标，复用 ChatStore/联系人/self_info/表映射/视频/文件/图片索引；多目标（非增量/非 --full-images/无自定义 media-map，走 single-pass 或纯文本）自动批量，暂存后移入 `raw/`，批量失败回退逐目标 `export` |
 | 刷新与快路径 | ✅ | `work/` 新鲜度只看主 `.db` + `keys.json`（不含 WAL/SHM），mtime-only 变化有 600 s 容忍；`--list/--list-contacts/--check/--dry-run` 用 `node:sqlite` 直接读 `work/` 的 session/contact 库（≈0.2–0.5 s，不再 spawn Python）；native `runWeFlow` 直连 venv `native-backend.py`；`--summary` 轻量档跳过媒体；`search` FTS 影子表 + 补扫（整命令 ≈5.5 s，旧 ≈9 min） |
 | 联系人/群/头像 | ✅ | `contacts` → `contacts.json` / `groups.json` / `avatars/`；真实数据 10309/602/3020 |
 | 公众号正文 | ✅ 可选 | `--fetch-articles`，仅 `mp.weixin.qq.com`，默认关闭；真实 canary 已抓到 Qwen4 正文 |
@@ -46,7 +47,7 @@
 | 4.1 后端 | ⏸ 暂缓 | 代码保留，但暂不维护/未真机验证；旧实现归档在 tag `archive-main-python-4.1-2026-11-18` |
 | 脱离 `weflow-cli` | ✅ 4.2 原生 | 4.2 默认 `native-backend.py` + `native-weflow.mjs`；4.1 代码保留但不维护；`--legacy-weflow` 保留回退 |
 | 环境体检 | ✅ | `--check`、`wechat42-export.mjs doctor` |
-| 测试 | ✅ | 105 项 Node + 94 项 Python |
+| 测试 | ✅ | 126 项 Node + 96 项 Python |
 
 ### 本机验证基线（微信 4.2.0.13）
 
@@ -75,6 +76,7 @@
 - 2026-11-24：真实 V2 图片 canary：`631878c3...dat` → PNG 11451 bytes；本机 1370 个视频无 V2，176592 个图片缓存无 WXGF 样本
 - 2026-11-27：默认自动刷新 canary：CCC 群 `--refresh` 读到 11/27 10:49:55 撤回系统提示；`--no-refresh` 复用旧 work，不触发重建
 - 2026-12-22：性能回归（真实 4.2，--no-refresh）：单目标 CCC 群默认导出 3.2 s（23 图 / 2 文件 / 4 视频，audit 1/1）；单目标 `--summary` 2.4 s；双目标默认 ≈14 s（3408 条，audit 2/2）；双目标 `--summary` 4.4 s；`--check` 0.46 s、`--list` 0.23 s、`--list-contacts` 0.22 s；audit 修复轮转分片同名表取最新分片
+- 2026-12-22：第二阶段（审计并入 Node + 原生 export-many）：双目标 CCC 群 + 2026闽南鸽王队（3408 条，大群 3019 条 / 170 图 / 56 视频）默认导出新旧产物 868 文件、大小/manifest/审计完全一致（db 3448 = raw 3448 = 导出 3408 + 跳过 40，complete 2/2）；`audit --deep` 整命令 0.61 s（旧 Python 子进程 0.6–1.0 s）；原生后端双目标热缓存 6.45 s → 5.81 s；wrapper `--summary` 双目标 3.4–3.6 s → 2.6 s；真实导出无 `NATIVE_STICKER_SEED_STALE`/重扫日志
 
 ## 二、已知限制
 
@@ -134,8 +136,8 @@
 ## 四、如何自检
 
 ```bash
-npm test                  # 105 项 Node 测试
-npm run test:py           # 94 项 Python 测试
+npm test                  # 126 项 Node 测试
+npm run test:py           # 96 项 Python 测试
 
 node scripts/wechat42-export.mjs doctor
 node scripts/wechat42-export.mjs audit --output "<导出目录>" --deep

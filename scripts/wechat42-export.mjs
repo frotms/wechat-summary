@@ -26,6 +26,7 @@ import { fileURLToPath } from 'node:url'
 import { nowStamp } from './lib/time.mjs'
 import { isPathInside } from './lib/config.mjs'
 import { parseArgv } from './lib/args.mjs'
+import { runWorkAudit, sqliteAvailable } from './lib/audit.mjs'
 import { typesNeedMedia, typesNeedNativeAssets } from './lib/types.mjs'
 import { sourceFingerprintSync, workIsFreshSync, writeStampSync } from './lib/freshness.mjs'
 
@@ -736,20 +737,49 @@ function runExport(values, args) {
         if (check.status !== 0) process.exit(check.status ?? 5)
       } else if (existsSync(config.workDir)) {
         console.error('完整性校验（数据库 → 原始 JSON → 导出 JSONL）...')
-        // Capture stdout so `--json` exports keep a clean machine-readable
-        // stdout; the audit summary goes to stderr instead.
-        const audit = run(config.venvPython, [AUDIT, '--output', outputArg, '--work-dir', config.workDir], {
-          env: sandboxEnv(config), capture: true,
-        })
-        if (audit.stdout) process.stderr.write(audit.stdout)
-        if (audit.stderr) process.stderr.write(audit.stderr)
-        if (audit.status !== 0) process.exit(audit.status ?? 5)
+        // In-process Node audit (~0.3 s) instead of the Python audit
+        // subprocess (~0.7-1 s). Fall back to Python when node:sqlite is
+        // unavailable or anything unexpected fails.
+        const audited = auditInProcess(outputArg, config.workDir)
+        if (audited) {
+          if (audited.error) process.stderr.write(`✗ ${audited.error}\n`)
+          if (audited.stdout) process.stderr.write(audited.stdout)
+          if (audited.exitCode !== 0) process.exit(audited.exitCode)
+        } else {
+          // Capture stdout so `--json` exports keep a clean machine-readable
+          // stdout; the audit summary goes to stderr instead.
+          const audit = run(config.venvPython, [AUDIT, '--output', outputArg, '--work-dir', config.workDir], {
+            env: sandboxEnv(config), capture: true,
+          })
+          if (audit.stdout) process.stderr.write(audit.stdout)
+          if (audit.stderr) process.stderr.write(audit.stderr)
+          if (audit.status !== 0) process.exit(audit.status ?? 5)
+        }
       } else {
         console.error('提示: work/ 不存在，跳过完整性校验；重建后可跑 audit')
       }
     }
   }
   process.exit(res.status ?? 0)
+}
+
+/**
+ * Work/-mode audit in-process with node:sqlite. Returns null when the Node
+ * audit cannot run (old Node without node:sqlite, unreadable manifest, ...)
+ * so the caller falls back to the Python audit. An invalid export directory
+ * (missing manifest/bundles) is reported as exit 1 with the Python error text.
+ */
+function auditInProcess(output, workDir, options = {}) {
+  if (!sqliteAvailable()) return null
+  try {
+    const result = runWorkAudit({ output, workDir, deep: Boolean(options.deep), json: Boolean(options.json) })
+    if (result.error) {
+      return { exitCode: 1, stdout: '', error: result.error }
+    }
+    return { exitCode: result.exitCode, stdout: result.stdout, error: '' }
+  } catch {
+    return null
+  }
 }
 
 function outputDirFromArgs(args) {
@@ -796,6 +826,15 @@ function runAudit(args) {
   if (workDir === config.workDir) ensureWorkFresh(config, values)
   if (!workDir || !existsSync(workDir)) {
     fail('明文 work/ 不存在；先运行 setup（或一次普通导出会重建）', 3)
+  }
+  const audited = auditInProcess(resolve(output), resolve(workDir), { deep, json })
+  if (audited) {
+    if (audited.error) {
+      console.error(audited.error)
+      process.exit(audited.exitCode || 1)
+    }
+    if (audited.stdout) process.stdout.write(audited.stdout)
+    process.exit(audited.exitCode)
   }
   const pythonArgs = [AUDIT, '--output', resolve(output), '--work-dir', resolve(workDir)]
   if (deep) pythonArgs.push('--deep')

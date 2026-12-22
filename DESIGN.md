@@ -469,7 +469,7 @@ key = md5(f"{seed}{wxid}EMOTICON")[:16]
 
 ### 6.7 完整性校验
 
-`manifest.stats` 只能说明“导出器自己认为导出了多少”，不能证明没漏。独立校验在 `scripts/wechat-audit.py`，导出后运行（4.2 自动；4.1 指定 `--output` 时自动，或用 `audit` 子命令）。
+`manifest.stats` 只能说明“导出器自己认为导出了多少”，不能证明没漏。独立校验默认用 Node 实现 `scripts/lib/audit.mjs`（`node:sqlite` 只读打开 `work/message/message_*.db`），在导出进程内完成（4.2 自动；4.1 指定 `--output` 时自动，或用 `audit` 子命令）；`node:sqlite` 不可用或抛错时回退 Python `scripts/wechat-audit.py`。
 
 对每个会话：
 
@@ -595,9 +595,12 @@ revokebatchmessage(local_id, batch_id, msg_unique_id, session_name,
 - **图片定位走 hardlink 索引**：`ChatStore.prefetch_hardlink(md5s)` 把范围内图片 md5 一次 `where md5 in (...)` 批量查 `hardlink.db` 的 `image_hardlink_info_v4`（不再整表 load 15 万行）；`hardlink_stem` 查缓存；`find_linked_image(md5)` 用 `dir2id` 把 `dir1/dir2` 翻译成 `attach/<top>/<YYYY-MM>/Img/<file>.dat` 后校验文件存在（`_h/_t` 后缀剥掉），命中即解密该缓存，失败再回退 `_images` 缓存索引与 md5 文件名。转发记录里的图片 md5 在 `messages()` 解析前批量预取。
 - **解析后不再重读 `messages()`**：`resolve_media(msgs, chat, image_aliases)` 在已解析消息上就地刷新 `media`/`poster`/`video_md5`/`image_md5`；`cmd_export` 的 `--media` 收尾直接复用第一次解析结果（旧实现又跑一遍 `messages()` + 重新解析，≈0.4–0.5 s）。
 - **小批解密/转码进程内完成**：`media.decrypt_images`/`prepare_wxam` 待处理数 < `INPROCESS_IMAGE_LIMIT`（24）时在当前进程处理，避免 Windows `ProcessPoolExecutor` 起子进程的 1–2 s；`resolve_ffmpeg` 依次找绝对路径 → `PATH` → `imageio_ffmpeg.get_ffmpeg_exe()`（venv 里已装，WXGF/HEVC 转码不再因 PATH 没有 ffmpeg 静默丢失）；`contacts()`/`self_info()`/`hardlink_rows()`/`image_index()` 在 `ChatStore` 内缓存。
+- **审计并入导出进程**：`lib/audit.mjs` 移植了 `wechat-audit.py` 的计数、边界尾部扣除、重复/时间窗外/媒体缺失检查与 `--deep` 逐条 `(local_id, server_id)` 对账（`server_id` 用 `cast(... as text)` 读，避开 `node:sqlite` 64 位整数溢出；数字 0 视为空），`runWorkAudit` 写 `audit.json` 并返回退出码；导出后审计与 `audit` 子命令不再 spawn Python（省 0.6–1.0 s/次），`--deep` 整命令 0.61 s。
+- **多目标合并为一个 Python 进程**：`native-backend.py export-many` 一次启动循环所有目标，复用同一 `ChatStore`（联系人/self_info/表映射/图片索引）、视频索引与文件索引（首个需要文件的消息才建）；Node 侧在 native 且 ≥2 目标、非 `--incremental`、非 `--full-images`、无自定义 media-map、走 single-pass 或纯文本时自动批量，先写 `<output>/.export-many-<pid>-<stamp>/` 暂存目录，成包时把 `<talker>_messages.json`/`<talker>_assets/` 移入各目标 `raw/`，结束清理暂存目录；批量失败或旧后端自动回退逐目标 `export`。`NO_MESSAGES` 结果沿用原告警分支。双目标热缓存 6.45 s → 5.81 s，目标越多收益越大。
 - **audit 轮转分片**：微信 4.2 轮转后同一个 `Msg_*` 表名可能同时出现在旧 `message_0.db` 与新的 `message_5.db`，`ChatStore.table_map()` 与 `wechat-audit.py table_shard_map()` 都按文件名排序、后者覆盖前者取最新分片；旧 audit 用 `setdefault` 取到旧分片会误报「库 0 ≠ 原始 394」。
 - 视频索引 `work/video_index.json` 按 mtime/size 增量；`--media` 默认直接读缓存（`load_video_index`），只有缓存缺失、超过 `WEFLOW_NATIVE_VIDEO_INDEX_TTL`（默认 600 秒）或显式刷新（`--refresh-video-index` / `WEFLOW_NATIVE_REFRESH_VIDEO_INDEX=1`）才重建。重建时 `attach` 只下钻 `Rec` 目录。
 - **直连原生后端**：`lib/weflow.mjs` 的 `runWeFlow` 在 shim 同目录存在 `native-backend.py` 且能找到 venv 解释器（`WEFLOW_NATIVE_PYTHON` → 4.2 配置 `venvPython` → 默认 venv）时，直接 spawn `python native-backend.py ...`，不再经过 `node native-weflow.mjs`（省两层 Node 启动 ≈0.5–0.8 s），并清掉宿主 `PYTHONPATH`；`--version`/`-v` 直接在 JS 里返回 `native-4.2`。外部 `weflow-cli`、缺 `native-backend.py` 的假 shim 或解释器不存在时保持原路径；`assertReadOnlyWeFlowArgs` 仍在 spawn 前生效。`native-backend.py` 与 `export.py` 懒加载 `media`/`net`/`sticker`/`zstandard`，纯文本导出不付这部分启动成本。
+- 本机实测（2026-12-22，第二阶段，`--no-refresh`，双目标 CCC 群 + 2026闽南鸽王队 2026-12-01..22，3408 条 / 394+3054 原始）：新旧产物 868 文件、大小/manifest/审计一致（db 3448 = 原始 3448 = 导出 3408 + 跳过 40，complete 2/2，`--deep` 0/0/0/0）；原生后端双目标热缓存 6.45 s → 5.81 s（冷启动 8.3–9.0 s → 6.7–7.8 s）；wrapper `--summary` 双目标 3.4–3.6 s → 2.6 s；导出后审计 0.38 s 且不起 Python；`NATIVE_STICKER_SEED_STALE` 误报消失。
 - 本机实测（2026-12-22，`--no-refresh`，含审计）：单目标 CCC 群（`25389436029@chatroom`，2026-12-01..22）默认导出 3.2 s（389 条，图片 23 / 文件 2 / 视频 4，audit 1/1）；单目标 `--summary` 2.4 s；双目标默认 ≈13–15 s（3408 条，其中大群 `52219909159@chatroom` 3019 条 / 170 图 / 56 视频，audit 2/2）；双目标 `--summary` 4.4 s；双目标纯文本 5.6 s；单群原生 `export json --media --from/--to` 热缓存 5.9–6.2 s（`messages` 0.68 s、`prepare_target_images` 0.15 s、`resolve_media` 0.02 s）。查询：`--check --json` 0.46 s、`--list --json` 0.23 s、`--list-contacts --json` 0.22 s（JS `localNativeInfo` 本体 34–64 ms）；`--version` 0.14 s；`search` 整命令 ≈5.5 s。
 - 本机实测（2026-12-21）：`--list --json` 0.85–0.98 s；`--check --json` 1.06 s；`--list-contacts --json` 0.95 s；`--dry-run --json` 0.98 s；单目标 `--summary` 2.47 s（首次触发 `work/` 重建 9.4 s）；双目标 `--summary --no-refresh` 14.9 s（109 条消息，text 89 / quote 10 / file 3 / system 3 / call 1 / history 3）；`info --json --sessions-limit 1000 --with-contacts` 1.74 s；`search` 整命令 ≈5.5 s（脚本 ≈3.5–5 s：影子表 FTS ≈1.1 s + 补扫 ≈2.5–3 s + 名字映射 ≈0.5 s）。
 - 本机实测（2026-12-18，492 会话、30 天单群）：纯文本 35 s → 7–8 s；全类型含媒体 ≈228 s → 26 s（冷缓存）/ 20–25 s（热缓存），其中媒体抽取单次 ≈5 s。
@@ -607,7 +610,7 @@ revokebatchmessage(local_id, batch_id, msg_unique_id, session_name,
 
 ## 10. 测试矩阵
 
-`npm test` 当前 105 项 Node 测试 + 94 项 Python 测试，全部通过。
+`npm test` 当前 126 项 Node 测试 + 96 项 Python 测试，全部通过。
 
 | 编号 | 测试 | 覆盖 |
 | --- | --- | --- |
@@ -678,6 +681,9 @@ revokebatchmessage(local_id, batch_id, msg_unique_id, session_name,
 | TC-065 | 直连媒体规划与 hardlink 缓存 | `test_native_direct_media.py`：消息月份直接命中与 fresh 跳过、跨月 `_h` 命中、XML md5 → hardlink 别名、转发图片走 hardlink 且缺失不扫描、`prefetch_hardlink` 单批 `md5 in (...)` 查询并缓存命中不重查、`resolve_media` 就地刷新、`decrypt_images` 小批进程内、`resolve_ffmpeg` 的 imageio-ffmpeg 回退 |
 | TC-066 | `node:sqlite` 原生 `info` 快路径 | `native-info.test.mjs`：`localNativeInfo` 返回与 `native-backend.py info` 相同的 sessions/contacts（排序、`@openim` 跳过、`displayName=remark||nick||username`、limit、`--sessions-limit 0`、无库容错、venv 依赖/pyvenv.cfg 版本）；`getNativeInfo` 命中快路径时不 spawn shim；`--check/--list` 不 spawn Python；`nativeBackendTarget`/`runWeFlow` 直连 `native-backend.py`、`--version` JS 内回答、非零退出与只读白名单保持 |
 | TC-067 | audit 轮转分片 | `test_audit.py`：`message_0.db` 与 `message_5.db` 存在同名 `Msg_*` 表时取较新的 `message_5.db`，不误报 `库 0 ≠ 原始` |
+| TC-068 | Node 进程内审计 | `audit.test.mjs`：`windowFromQuery` 本地日边界；完整链通过；轮转分片取最新；缺行/库≠原始判不完整；时间窗外/重复 id/媒体断裂告警；同秒尾部按 `coverage.boundary` 扣除；`--deep` 逐条 `(local_id, server_id)`（含 64 位整数、0 值、一丢一重、尾部缺失、类型不符、limit、`generatedAt` 回退）；`runWorkAudit` 写 `audit.json` 并在不完整时返回 5 |
+| TC-069 | 原生批量导出 `export-many` | `export-many.test.mjs`：外部 cli 不提供批量、空 talker 直接空结果；多目标只起一次 `export-many`（无 `export`、参数含 talker/时间窗、无 `--media`），产物移入 `raw/` 且无暂存目录残留；单目标仍走 `export`；旧后端/批量失败回退逐目标；`--types text,image` 批量带 `--media` 且保留 `single-pass` 元数据；无消息目标转告警且其余成功；`test_native_backend.py`：`export-many` 复用单进程、各目标结果、JSON 与单目标 `export` 字节一致、`EXPORT_MANY_PARTIAL`/退出码 1、`--limit` 边界；`safety.test.mjs`：白名单放行带 talker 的 `export-many`，缺 talker 拒绝 |
+| TC-070 | 表情缓存 seed 探针 | `test_native_cache.py`：缓存 seed 探针优先挑已缓存的消息表情（不调用 `find_sticker_seed`、首个 `prepare_sticker` 为缓存 id、seed 文件不变）；失效 seed 仍自动重探 |
 
 端到端测试用 `tests/fixtures/fake-weflow.mjs` 模拟 `weflow-cli` 的 CLI 契约，并构造一个合成微信账号目录（`db_storage/message/message_0.db` + `msg/video/2026-01/<md5>.mp4`），因此无需真实微信数据即可回归。
 

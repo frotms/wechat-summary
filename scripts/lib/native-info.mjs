@@ -19,7 +19,7 @@ export const NATIVE_VERSION = 'native-4.2'
 export const NATIVE_BACKEND_FILE = 'native-backend.py'
 
 let sqliteModule
-function loadSqlite() {
+export function loadSqlite() {
   if (sqliteModule !== undefined) return sqliteModule
   sqliteModule = null
   try {

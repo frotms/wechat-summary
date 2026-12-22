@@ -34,6 +34,7 @@ import {
   describeWeFlow,
   exportAssets,
   exportJson,
+  exportMany,
   getNativeInfo,
   getVersion,
   isNativeWeflow,
@@ -85,7 +86,7 @@ import {
   writeText,
 } from './lib/media.mjs'
 
-const SKILL_VERSION = '1.16.0'
+const SKILL_VERSION = '1.17.0'
 
 const ALL_TYPES = [
   'text', 'image', 'file', 'video', 'voice', 'emoji',
@@ -836,6 +837,28 @@ async function readMediaManifest(rawDir, talker) {
   return { records, documents, path: candidates[0].path, raw }
 }
 
+/**
+ * Move one target's staged `export-many` output (`<talker>_messages.json` and
+ * `<talker>_assets/`) from the shared staging directory into its bundle's
+ * `raw/`. Same volume, so rename is cheap; a cross-device / locked rename
+ * falls back to a copy.
+ */
+async function moveStagedTarget(stagingDir, rawDir, talker) {
+  const jsonName = `${talker}_messages.json`
+  const assetsName = `${talker}_assets`
+  for (const name of [jsonName, assetsName]) {
+    const source = join(stagingDir, name)
+    if (!(await pathExists(source))) continue
+    const dest = join(rawDir, name)
+    await fs.rm(dest, { recursive: true, force: true })
+    try {
+      await fs.rename(source, dest)
+    } catch {
+      await fs.cp(source, dest, { recursive: true })
+    }
+  }
+}
+
 function mediaDaysOf(rawMessages, time) {
   const range = time.fromDate && time.toDate ? new Set(eachDate(time.fromDate, time.toDate)) : null
   const days = new Set()
@@ -1349,275 +1372,331 @@ async function runExport(opts) {
   // separate extraction step below.
   const singlePassMedia = mediaEnabled && pyReady && isNativeWeflow(ctx)
     && opts.mediaStrategy === 'auto' && !opts.fullImages && !mediaMap
+  // Batch path: one native backend process exports every target, keeping the
+  // ChatStore / table map / contacts / video index / file index warm across
+  // targets (~1.0-1.5 s saved per extra target). Only the single-pass native
+  // path is batchable; incremental, per-day/full media strategies, external
+  // media maps and the external weflow-cli fall back to one process per target.
+  const batchMedia = singlePassMedia || inlineMedia
+  const batchEligible = isNativeWeflow(ctx) && targets.length > 1
+    && !opts.incremental && !opts.fullImages && !mediaMap
+    && (singlePassMedia || !mediaEnabled)
+  let staged = null
+  if (batchEligible) {
+    const stagingDir = join(outputDir, `.export-many-${process.pid}-${nowStamp()}`)
+    progress(opts, `批量导出 ${targets.length} 个会话（原生后端单进程）...`)
+    try {
+      await ensureDir(stagingDir)
+      const batch = exportMany(ctx, {
+        talkers: targets.map((target) => target.id),
+        outputDir: stagingDir,
+        dateArg: time.dateArg,
+        fromArg: time.fromArg,
+        toArg: time.toArg,
+        limit: opts.limit,
+        media: batchMedia,
+        timeoutMs: opts.timeoutMinutes * 60_000,
+      })
+      if (batch && Array.isArray(batch.results) && batch.results.length) {
+        staged = {
+          dir: stagingDir,
+          byTalker: new Map(batch.results.map((item) => [String(item?.talker ?? ''), item])),
+        }
+      } else {
+        await rmQuiet(stagingDir)
+      }
+    } catch {
+      // Older backend without `export-many` or a transient failure: the
+      // per-target sequential path below still produces the same output.
+      await rmQuiet(stagingDir)
+      staged = null
+    }
+  }
   const existingManifest = opts.incremental ? await readTopManifest(outputDir) : null
   const previousBundles = Array.isArray(existingManifest?.bundles)
     ? existingManifest.bundles.filter((entry) => entry?.target?.id && entry?.dir)
     : []
 
-  for (let index = 0; index < targets.length; index += 1) {
-    const target = targets[index]
-    const plannedDirName = targetDirName(target, usedDirs)
-    let dirName = plannedDirName
-    let bundleDir = join(outputDir, dirName)
-    if (opts.incremental) {
-      const found = await findExistingBundle(outputDir, target.id)
-      if (found) {
-        bundleDir = found
-        dirName = pathToPosix(relative(outputDir, bundleDir))
-        usedDirs.add(dirName)
-      }
-    }
-    const rawDir = join(bundleDir, 'raw')
-    await ensureDir(rawDir)
-    progress(opts, `[${index + 1}/${targets.length}] ${targetLabel(target)}`)
-
-    try {
-      let targetTime = time
-      let existingRecords = []
-      let existingMediaEntries = []
-      let existingStats = null
-      let previousState = null
-      let hashIndex = null
+  try {
+    for (let index = 0; index < targets.length; index += 1) {
+      const target = targets[index]
+      const plannedDirName = targetDirName(target, usedDirs)
+      let dirName = plannedDirName
+      let bundleDir = join(outputDir, dirName)
       if (opts.incremental) {
-        existingRecords = await loadRecords(bundleDir)
-        existingMediaEntries = await loadMediaEntries(bundleDir)
-        previousState = await loadState(bundleDir)
-        const previousManifest = await readJson(join(bundleDir, 'manifest.json')).catch(() => null)
-        existingStats = previousManifest?.stats || null
-        const previousTypes = previousManifest?.query?.types
-        if (Array.isArray(previousTypes)) {
-          const before = [...previousTypes].map(String).sort().join(',')
-          const now = [...types].map(String).sort().join(',')
-          if (before !== now) {
-            warnings.push(`${target.name || target.id}: 增量 --types 与上次不同；旧消息不会按新类型回填`)
+        const found = await findExistingBundle(outputDir, target.id)
+        if (found) {
+          bundleDir = found
+          dirName = pathToPosix(relative(outputDir, bundleDir))
+          usedDirs.add(dirName)
+        }
+      }
+      const rawDir = join(bundleDir, 'raw')
+      await ensureDir(rawDir)
+      progress(opts, `[${index + 1}/${targets.length}] ${targetLabel(target)}`)
+
+      try {
+        let targetTime = time
+        let existingRecords = []
+        let existingMediaEntries = []
+        let existingStats = null
+        let previousState = null
+        let hashIndex = null
+        if (opts.incremental) {
+          existingRecords = await loadRecords(bundleDir)
+          existingMediaEntries = await loadMediaEntries(bundleDir)
+          previousState = await loadState(bundleDir)
+          const previousManifest = await readJson(join(bundleDir, 'manifest.json')).catch(() => null)
+          existingStats = previousManifest?.stats || null
+          const previousTypes = previousManifest?.query?.types
+          if (Array.isArray(previousTypes)) {
+            const before = [...previousTypes].map(String).sort().join(',')
+            const now = [...types].map(String).sort().join(',')
+            if (before !== now) {
+              warnings.push(`${target.name || target.id}: 增量 --types 与上次不同；旧消息不会按新类型回填`)
+            }
+          }
+          if (!previousState && existingRecords.length) {
+            previousState = stateFromRecords(existingRecords, target)
+            warnings.push(`${target.name || target.id}: 缺少 state.json，已从 messages.jsonl 推导增量边界`)
+          }
+          hashIndex = await buildHashIndex(bundleDir, existingMediaEntries)
+          targetTime = incrementalTimeWindow(time, previousState)
+        }
+        const stagedResult = staged ? staged.byTalker.get(String(target.id)) : null
+        let jsonResult = null
+        if (stagedResult) {
+          if (stagedResult.success === true) {
+            await moveStagedTarget(staged.dir, rawDir, target.id)
+            jsonResult = { ...stagedResult, path: join(rawDir, `${target.id}_messages.json`) }
+          } else {
+            jsonResult = stagedResult
           }
         }
-        if (!previousState && existingRecords.length) {
-          previousState = stateFromRecords(existingRecords, target)
-          warnings.push(`${target.name || target.id}: 缺少 state.json，已从 messages.jsonl 推导增量边界`)
+        if (!jsonResult) {
+          jsonResult = exportJson(ctx, {
+            talker: target.id,
+            outputDir: rawDir,
+            dateArg: targetTime.dateArg,
+            fromArg: targetTime.fromArg,
+            toArg: targetTime.toArg,
+            limit: opts.limit,
+            media: inlineMedia || singlePassMedia,
+            timeoutMs: opts.timeoutMinutes * 60_000,
+          })
         }
-        hashIndex = await buildHashIndex(bundleDir, existingMediaEntries)
-        targetTime = incrementalTimeWindow(time, previousState)
-      }
-      const jsonResult = exportJson(ctx, {
-        talker: target.id,
-        outputDir: rawDir,
-        dateArg: targetTime.dateArg,
-        fromArg: targetTime.fromArg,
-        toArg: targetTime.toArg,
-        limit: opts.limit,
-        media: inlineMedia || singlePassMedia,
-        timeoutMs: opts.timeoutMinutes * 60_000,
-      })
 
-      let rawMessages = []
-      let coverage = null
-      if (jsonResult?.success === true) {
-        const reported = jsonResult.path || join(rawDir, `${target.id}_messages.json`)
-        const jsonPath = isAbsolute(reported) ? reported : resolve(rawDir, reported)
-        if (!(await pathExists(jsonPath))) {
-          throw new ExportError(`导出 JSON 不存在: ${jsonPath}`, { code: 'EXPORT_JSON_MISSING' })
+        let rawMessages = []
+        let coverage = null
+        if (jsonResult?.success === true) {
+          const reported = jsonResult.path || join(rawDir, `${target.id}_messages.json`)
+          const jsonPath = isAbsolute(reported) ? reported : resolve(rawDir, reported)
+          if (!(await pathExists(jsonPath))) {
+            throw new ExportError(`导出 JSON 不存在: ${jsonPath}`, { code: 'EXPORT_JSON_MISSING' })
+          }
+          const parsed = await readRawMessages(jsonPath)
+          rawMessages = parsed.messages
+          coverage = parsed.coverage
+        } else if (String(jsonResult?.error || '').includes('未找到消息')) {
+          warnings.push(`${target.name || target.id}: 该时间范围内没有消息`)
+        } else {
+          throw new ExportError(jsonResult?.error || 'weflow-cli JSON 导出失败', {
+            code: jsonResult?.code || 'JSON_EXPORT_FAILED',
+          })
         }
-        const parsed = await readRawMessages(jsonPath)
-        rawMessages = parsed.messages
-        coverage = parsed.coverage
-      } else if (String(jsonResult?.error || '').includes('未找到消息')) {
-        warnings.push(`${target.name || target.id}: 该时间范围内没有消息`)
-      } else {
-        throw new ExportError(jsonResult?.error || 'weflow-cli JSON 导出失败', {
-          code: jsonResult?.code || 'JSON_EXPORT_FAILED',
-        })
-      }
 
-      if (coverage?.mayHaveMore === true) {
-        warnings.push(`${target.name || target.id}: 可能还有更多消息未返回（coverage.mayHaveMore=true）`)
-      }
-      rawMessages = rawMessages.filter((message) => isWithinWindow(message.createTime, targetTime))
+        if (coverage?.mayHaveMore === true) {
+          warnings.push(`${target.name || target.id}: 可能还有更多消息未返回（coverage.mayHaveMore=true）`)
+        }
+        rawMessages = rawMessages.filter((message) => isWithinWindow(message.createTime, targetTime))
 
-      const mediaState = {
-        requested: mediaEnabled,
-        performed: false,
-        skipped: false,
-        failed: false,
-        strategy: opts.mediaStrategy,
-        strategyUsed: null,
-        runs: 0,
-        completed: 0,
-        error: null,
-      }
+        const mediaState = {
+          requested: mediaEnabled,
+          performed: false,
+          skipped: false,
+          failed: false,
+          strategy: opts.mediaStrategy,
+          strategyUsed: null,
+          runs: 0,
+          completed: 0,
+          error: null,
+        }
 
-      if (inlineMedia) {
-        mediaState.performed = true
-        mediaState.skipped = false
-        mediaState.strategyUsed = 'inline-native'
-      } else if (singlePassMedia) {
-        // `export json --media` already extracted every asset into rawDir;
-        // there is no second process. A failed/empty JSON export extracted
-        // nothing, so mirror the `none` outcome of the separate pass.
-        const extracted = jsonResult?.success === true
-        mediaState.performed = true
-        mediaState.skipped = false
-        mediaState.strategyUsed = extracted ? 'single-pass' : 'none'
-        mediaState.runs = extracted ? 1 : 0
-        mediaState.completed = extracted ? 1 : 0
-      } else if (mediaEnabled && pyReady) {
-        const media = await extractMediaForTarget({
-          ctx,
+        if (inlineMedia) {
+          mediaState.performed = true
+          mediaState.skipped = false
+          mediaState.strategyUsed = 'inline-native'
+        } else if (singlePassMedia) {
+          // `export json --media` already extracted every asset into rawDir;
+          // there is no second process. A failed/empty JSON export extracted
+          // nothing, so mirror the `none` outcome of the separate pass.
+          const extracted = jsonResult?.success === true
+          mediaState.performed = true
+          mediaState.skipped = false
+          mediaState.strategyUsed = extracted ? 'single-pass' : 'none'
+          mediaState.runs = extracted ? 1 : 0
+          mediaState.completed = extracted ? 1 : 0
+        } else if (mediaEnabled && pyReady) {
+          const media = await extractMediaForTarget({
+            ctx,
+            target,
+            rawDir,
+            rawMessages,
+            time: targetTime,
+            opts,
+            warnings,
+          })
+          mediaState.performed = media.performed
+          mediaState.failed = media.failed
+          mediaState.strategyUsed = media.strategyUsed
+          mediaState.runs = media.runs
+          mediaState.completed = media.completed
+          mediaState.error = media.error
+          if (media.failed) warnings.push(`${target.name || target.id}: 媒体抽取未完成，缺失项已标注`)
+        } else {
+          mediaState.skipped = true
+        }
+
+        const mediaManifest = mediaState.performed || inlineMedia
+          ? await readMediaManifest(rawDir, target.id)
+          : { records: {}, documents: {}, path: null }
+
+        const bundleWarnings = []
+        const bundle = await buildTargetBundle({
           target,
-          rawDir,
           rawMessages,
-          time: targetTime,
-          opts,
-          warnings,
+          rawDir,
+          mediaManifest,
+          mediaMap,
+          revokeMap,
+          revokeReport,
+          videoIndex: video.index,
+          contactMap,
+          bundleDir,
+          types,
+          mediaState,
+          warnings: bundleWarnings,
+          meta: {
+            weflowVersion,
+            mediaStrategy: mediaState.strategyUsed || opts.mediaStrategy,
+          },
+          existingRecords,
+          existingMediaEntries,
+          existingStats,
+          hashIndex,
+          redact: opts.redact || 'none',
+          incremental: opts.incremental ? {
+            enabled: true,
+            fromDate: targetTime.fromDate || '',
+            previousLastTimestamp: Number(previousState?.lastTimestamp) || 0,
+          } : null,
+          queryLabel: targetTime.label,
+          queryDate: targetTime.dateArg,
+          queryFrom: targetTime.fromArg,
+          queryTo: targetTime.toArg,
+          limit: opts.limit,
+          meLabel: opts.meLabel || '我',
+          ownWxid: config.wxid || '',
+          includeRaw: Boolean(opts.includeRaw),
+          html: opts.html !== false,
+          markdown: opts.markdown !== false,
+          maxHtmlMessages: opts.maxHtmlMessages,
+          videoCandidates: parseVideoMd5Candidates,
+          videoRootsFound: Boolean(video.roots.length || video.index?.files?.length),
         })
-        mediaState.performed = media.performed
-        mediaState.failed = media.failed
-        mediaState.strategyUsed = media.strategyUsed
-        mediaState.runs = media.runs
-        mediaState.completed = media.completed
-        mediaState.error = media.error
-        if (media.failed) warnings.push(`${target.name || target.id}: 媒体抽取未完成，缺失项已标注`)
-      } else {
-        mediaState.skipped = true
-      }
+        for (const warning of bundleWarnings) warnings.push(`${target.name || target.id}: ${warning}`)
 
-      const mediaManifest = mediaState.performed || inlineMedia
-        ? await readMediaManifest(rawDir, target.id)
-        : { records: {}, documents: {}, path: null }
+        let incrementalReport = null
+        if (opts.incremental) {
+          const info = bundle.incremental || {}
+          const records = bundle.records || []
+          const lastRecord = records.length ? records[records.length - 1] : null
+          const maxTimestamp = records.reduce(
+            (value, record) => Math.max(value, Number(record?.timestamp) || 0), 0)
+          const stateValue = {
+            target: {
+              id: target.id,
+              name: target.name || target.id,
+              kind: target.kind,
+            },
+            lastTimestamp: maxTimestamp,
+            lastMessageId: lastRecord?.id || '',
+            messageCount: records.length,
+          }
+          await writeState(bundleDir, stateValue)
+          incrementalReport = {
+            target: stateValue.target,
+            fromDate: targetTime.fromDate || '',
+            previousLastTimestamp: Number(previousState?.lastTimestamp) || 0,
+            previousMessages: Number(info.previousRecords) || 0,
+            fetchedMessages: Number(info.fetchedMessages) || 0,
+            parsedRecords: Number(info.parsedRecords) || 0,
+            newMessages: Number(info.newRecords) || 0,
+            duplicateMessages: Number(info.duplicateRecords) || 0,
+            totalMessages: Number(info.totalRecords) || records.length,
+            firstTimestamp: records.length ? records[0].timestamp : null,
+            lastTimestamp: maxTimestamp,
+            check: { ok: true },
+          }
+          await writeReport(bundleDir, incrementalReport)
+          const incrementalCheck = await checkIncrementalBundle(bundleDir)
+          if (!incrementalCheck.ok) {
+            if (previousState) await writeState(bundleDir, previousState)
+            else await fs.rm(join(bundleDir, 'state.json'), { force: true })
+            incrementalReport.check = { ok: false, problems: incrementalCheck.problems }
+            await writeReport(bundleDir, incrementalReport)
+            throw new ExportError(`增量校验失败：${incrementalCheck.problems.join('；')}`, {
+              code: 'INCREMENTAL_CHECK_FAILED',
+            })
+          }
+          incrementalReport.check = {
+            ok: true,
+            duplicateIds: incrementalCheck.checks.duplicateIds.length,
+            missingMedia: incrementalCheck.checks.missingMedia.length,
+            duplicateMedia: incrementalCheck.checks.duplicateMedia.length,
+          }
+          await writeReport(bundleDir, incrementalReport)
+        }
 
-      const bundleWarnings = []
-      const bundle = await buildTargetBundle({
-        target,
-        rawMessages,
-        rawDir,
-        mediaManifest,
-        mediaMap,
-        revokeMap,
-        revokeReport,
-        videoIndex: video.index,
-        contactMap,
-        bundleDir,
-        types,
-        mediaState,
-        warnings: bundleWarnings,
-        meta: {
-          weflowVersion,
-          mediaStrategy: mediaState.strategyUsed || opts.mediaStrategy,
-        },
-        existingRecords,
-        existingMediaEntries,
-        existingStats,
-        hashIndex,
-        redact: opts.redact || 'none',
-        incremental: opts.incremental ? {
-          enabled: true,
-          fromDate: targetTime.fromDate || '',
-          previousLastTimestamp: Number(previousState?.lastTimestamp) || 0,
-        } : null,
-        queryLabel: targetTime.label,
-        queryDate: targetTime.dateArg,
-        queryFrom: targetTime.fromArg,
-        queryTo: targetTime.toArg,
-        limit: opts.limit,
-        meLabel: opts.meLabel || '我',
-        ownWxid: config.wxid || '',
-        includeRaw: Boolean(opts.includeRaw),
-        html: opts.html !== false,
-        markdown: opts.markdown !== false,
-        maxHtmlMessages: opts.maxHtmlMessages,
-        videoCandidates: parseVideoMd5Candidates,
-        videoRootsFound: Boolean(video.roots.length || video.index?.files?.length),
-      })
-      for (const warning of bundleWarnings) warnings.push(`${target.name || target.id}: ${warning}`)
+        if (opts.pruneRaw) await rmQuiet(rawDir)
 
-      let incrementalReport = null
-      if (opts.incremental) {
-        const info = bundle.incremental || {}
-        const records = bundle.records || []
-        const lastRecord = records.length ? records[records.length - 1] : null
-        const maxTimestamp = records.reduce(
-          (value, record) => Math.max(value, Number(record?.timestamp) || 0), 0)
-        const stateValue = {
+        bundleSummaries.push({
           target: {
             id: target.id,
             name: target.name || target.id,
             kind: target.kind,
           },
-          lastTimestamp: maxTimestamp,
-          lastMessageId: lastRecord?.id || '',
-          messageCount: records.length,
-        }
-        await writeState(bundleDir, stateValue)
-        incrementalReport = {
-          target: stateValue.target,
-          fromDate: targetTime.fromDate || '',
-          previousLastTimestamp: Number(previousState?.lastTimestamp) || 0,
-          previousMessages: Number(info.previousRecords) || 0,
-          fetchedMessages: Number(info.fetchedMessages) || 0,
-          parsedRecords: Number(info.parsedRecords) || 0,
-          newMessages: Number(info.newRecords) || 0,
-          duplicateMessages: Number(info.duplicateRecords) || 0,
-          totalMessages: Number(info.totalRecords) || records.length,
-          firstTimestamp: records.length ? records[0].timestamp : null,
-          lastTimestamp: maxTimestamp,
-          check: { ok: true },
-        }
-        await writeReport(bundleDir, incrementalReport)
-        const incrementalCheck = await checkIncrementalBundle(bundleDir)
-        if (!incrementalCheck.ok) {
-          if (previousState) await writeState(bundleDir, previousState)
-          else await fs.rm(join(bundleDir, 'state.json'), { force: true })
-          incrementalReport.check = { ok: false, problems: incrementalCheck.problems }
-          await writeReport(bundleDir, incrementalReport)
-          throw new ExportError(`增量校验失败：${incrementalCheck.problems.join('；')}`, {
-            code: 'INCREMENTAL_CHECK_FAILED',
-          })
-        }
-        incrementalReport.check = {
-          ok: true,
-          duplicateIds: incrementalCheck.checks.duplicateIds.length,
-          missingMedia: incrementalCheck.checks.missingMedia.length,
-          duplicateMedia: incrementalCheck.checks.duplicateMedia.length,
-        }
-        await writeReport(bundleDir, incrementalReport)
+          dir: dirName,
+          stats: bundle.manifest.stats,
+          html: Boolean(bundle.manifest.files.html),
+          markdown: Boolean(bundle.manifest.files.markdown),
+          warnings: bundle.manifest.warnings,
+          ...(incrementalReport ? { incremental: incrementalReport } : {}),
+        })
+        progress(
+          opts,
+          `    完成：${bundle.manifest.stats.exportedMessages} 条，`
+          + (incrementalReport
+            ? `新增 ${incrementalReport.newMessages} / 重复 ${incrementalReport.duplicateMessages}，`
+            : '')
+          + `图片 ${bundle.manifest.stats.media.images.found}，`
+          + `文件 ${bundle.manifest.stats.media.files.found}，`
+          + `视频 ${bundle.manifest.stats.media.videos.found}`,
+        )
+      } catch (error) {
+        const message = error?.message || String(error)
+        if (!opts.allowPartial) throw error
+        failures.push({
+          target: { id: target.id, name: target.name || target.id, kind: target.kind },
+          code: error?.code || 'TARGET_FAILED',
+          error: message,
+        })
+        warnings.push(`${target.name || target.id}: 导出失败（${message}）`)
+        progress(opts, `    失败：${message}`)
       }
-
-      if (opts.pruneRaw) await rmQuiet(rawDir)
-
-      bundleSummaries.push({
-        target: {
-          id: target.id,
-          name: target.name || target.id,
-          kind: target.kind,
-        },
-        dir: dirName,
-        stats: bundle.manifest.stats,
-        html: Boolean(bundle.manifest.files.html),
-        markdown: Boolean(bundle.manifest.files.markdown),
-        warnings: bundle.manifest.warnings,
-        ...(incrementalReport ? { incremental: incrementalReport } : {}),
-      })
-      progress(
-        opts,
-        `    完成：${bundle.manifest.stats.exportedMessages} 条，`
-        + (incrementalReport
-          ? `新增 ${incrementalReport.newMessages} / 重复 ${incrementalReport.duplicateMessages}，`
-          : '')
-        + `图片 ${bundle.manifest.stats.media.images.found}，`
-        + `文件 ${bundle.manifest.stats.media.files.found}，`
-        + `视频 ${bundle.manifest.stats.media.videos.found}`,
-      )
-    } catch (error) {
-      const message = error?.message || String(error)
-      if (!opts.allowPartial) throw error
-      failures.push({
-        target: { id: target.id, name: target.name || target.id, kind: target.kind },
-        code: error?.code || 'TARGET_FAILED',
-        error: message,
-      })
-      warnings.push(`${target.name || target.id}: 导出失败（${message}）`)
-      progress(opts, `    失败：${message}`)
     }
+  } finally {
+    if (staged) await rmQuiet(staged.dir)
   }
 
   let allBundles = bundleSummaries

@@ -326,7 +326,7 @@ python -m pip install imageio-ffmpeg
 - `coverage.mayHaveMore` 是否为 true
 - `messages.jsonl` 引用的媒体文件是否真的在磁盘上
 
-结果写到导出根目录的 `audit.json`，并在终端打印摘要。不完整时退出码 **5**（产物仍然保留，便于排查）。跳过用 `--no-audit`。
+结果写到导出根目录的 `audit.json`，并在终端打印摘要。不完整时退出码 **5**（产物仍然保留，便于排查）。跳过用 `--no-audit`。导出后审计与 `audit` 子命令默认在 Node 进程内用 `node:sqlite` 完成（`lib/audit.mjs`），不再起 Python 子进程；不可用时回退 `wechat-audit.py`。
 
 手动校验：
 
@@ -449,7 +449,7 @@ node scripts/wechat41-export.mjs audit --output "<导出目录>" --deep
 
 原生 `--media` 里图片解密只扫描导出消息所在月份的 `msg/attach/<top>/<YYYY-MM>/Img`（转发聊天记录里的图片回退到全月扫描）；视频索引默认读 `work/video_index.json` 缓存，超过 `WEFLOW_NATIVE_VIDEO_INDEX_TTL` 秒（默认 600）或显式刷新（`WEFLOW_NATIVE_REFRESH_VIDEO_INDEX=1` / `--refresh-video-index`）才重建；`--refresh` 只重建 `work/`，不强制重建文件/视频索引（文件索引另有 `WEFLOW_NATIVE_REFRESH_FILE_INDEX=1`）。
 
-原生导出的图片定位走 `hardlink.db` 索引（`dir1/dir2` → `attach/<top>/<YYYY-MM>/Img/<file>.dat`），解析后不再重读消息库；`--check/--list/--list-contacts/--dry-run` 由 `node:sqlite` 直接读 `work/` 的 session/contact 库（≈0.2–0.5 s，不再起 Python），native 导出直连 `native-backend.py` 不再经过 Node shim。
+原生导出的图片定位走 `hardlink.db` 索引（`dir1/dir2` → `attach/<top>/<YYYY-MM>/Img/<file>.dat`），解析后不再重读消息库；`--check/--list/--list-contacts/--dry-run` 由 `node:sqlite` 直接读 `work/` 的 session/contact 库（≈0.2–0.5 s，不再起 Python），native 导出直连 `native-backend.py` 不再经过 Node shim。多目标（非增量、走 single-pass 或纯文本）会自动走原生 `export-many`，一个 Python 进程导出所有目标并复用索引；表情缓存 seed 用已缓存的表情做探针，不再每次全量扫描。
 
 视频单独处理：微信把视频存成 `msg/video/YYYY-MM/<md5>.mp4`（自发视频可能是 `<md5>_raw.mp4`）。skill 从消息 XML 的 `md5/rawmd5` 匹配文件并复制；不做猜测，找不到就写 `missing` 原因。
 
@@ -472,7 +472,7 @@ node scripts/wechat41-export.mjs audit --output "<导出目录>" --deep
 npm test
 ```
 
-当前 105 项 Node 测试 + 94 项 Python 测试，覆盖：
+当前 126 项 Node 测试 + 96 项 Python 测试，覆盖：
 
 - 参数解析、日期窗口、类型映射
 - 文件 appmsg / 视频 md5 / 群发送者前缀 / 链接 fallback
@@ -487,7 +487,8 @@ npm test
 - 小程序字段、合并转发内层媒体、V2 图片/WXGF、脱敏、加密包、保留期清理
 - 公众号正文/表情 CDN 的域名白名单、文章正文提取、单文件 `decrypt-image`
 - 文本型导出跳过媒体/表情映射（不扫媒体、不扫 sticker seed）
-- 只读命令白名单、输出路径保护
+- 只读命令白名单、输出路径保护（含 `export-many` 必须带会话 id）
+- 进程内审计（Node `node:sqlite` 计数/边界扣除/`--deep` 逐条对账/退出码 5）、原生 `export-many` 批量导出与回退、表情缓存 seed 探针
 - Level 2 原生 4.2 后端：sessions/contacts/export json（含图片/文件）
 - 端到端：假 `weflow-cli` + 合成微信目录，验证文本/图片/文件/视频/语音/表情、引用/合并转发、转账/红包/位置/名片、链接 fallback、缺失原因、dry-run、列表过滤、公众号批量、环境体检、输出目录保护
 

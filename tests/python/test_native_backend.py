@@ -113,6 +113,86 @@ class NativeBackendTest(unittest.TestCase):
             self.assertEqual(payload["messages"][0]["parsedContent"], "hello")
             self.assertEqual(payload["messages"][0]["isSend"], 0)
 
+    def test_export_many_reuses_one_process_and_reports_per_target(self):
+        other = "456@chatroom"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work, _account, cfg = self.make_fixture(root)
+            table = "Msg_" + hashlib.md5(TARGET.encode()).hexdigest()
+            other_table = "Msg_" + hashlib.md5(other.encode()).hexdigest()
+            conn = sqlite3.connect(work / "message" / "message_0.db")
+            conn.execute(
+                f'create table "{other_table}" (local_id integer, server_id text, '
+                "local_type integer, real_sender_id integer, create_time integer, "
+                "message_content blob, packed_info_data blob)"
+            )
+            conn.execute(f'insert into "{table}" values (?, ?, ?, ?, ?, ?, ?)',
+                         (2, "srv-2", 1, 1, TS + 5, b"second", b""))
+            conn.execute(f'insert into "{other_table}" values (?, ?, ?, ?, ?, ?, ?)',
+                         (1, "o-1", 1, 1, TS + 7, b"other hello", b""))
+            conn.commit()
+            conn.close()
+
+            out = root / "out-many"
+            res = self.run_native(
+                root, cfg, "export-many", TARGET, other, "999@chatroom",
+                "--from", "2026-01-05", "--to", "2026-01-05",
+                "--output", str(out), "--limit", "0", "--contract", "weflow-v1",
+                "--non-interactive", "--json",
+            )
+            # One empty talker makes the batch "partial" (exit 1) but the other
+            # targets are still written and reported individually.
+            self.assertEqual(res.returncode, 1, res.stderr)
+            data = json.loads(res.stdout)
+            self.assertFalse(data["success"])
+            self.assertEqual(data["code"], "EXPORT_MANY_PARTIAL")
+            by_talker = {item["talker"]: item for item in data["results"]}
+            self.assertTrue(by_talker[TARGET]["success"])
+            self.assertEqual(by_talker[TARGET]["count"], 2)
+            self.assertEqual(by_talker[TARGET]["path"],
+                             str((out / f"{TARGET}_messages.json").resolve()))
+            self.assertTrue(by_talker[other]["success"])
+            self.assertEqual(by_talker[other]["count"], 1)
+            self.assertEqual(by_talker["999@chatroom"]["code"], "NO_MESSAGES")
+
+            payload = json.loads((out / f"{other}_messages.json").read_text(encoding="utf-8"))
+            self.assertEqual(payload["source"], "native-backend")
+            self.assertEqual(payload["messages"][0]["rawContent"], "other hello")
+            self.assertEqual(payload["coverage"]["boundary"],
+                             {"createTime": TS + 7, "localId": 1})
+            payload = json.loads((out / f"{TARGET}_messages.json").read_text(encoding="utf-8"))
+            self.assertEqual([item["localId"] for item in payload["messages"]], [1, 2])
+
+            # Same JSON as a single-target `export` produces.
+            single = root / "out-single"
+            res = self.run_native(
+                root, cfg, "export", TARGET, "json",
+                "--from", "2026-01-05", "--to", "2026-01-05",
+                "--output", str(single), "--limit", "0", "--contract", "weflow-v1",
+                "--non-interactive", "--json",
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(
+                (out / f"{TARGET}_messages.json").read_text(encoding="utf-8"),
+                (single / f"{TARGET}_messages.json").read_text(encoding="utf-8"),
+            )
+
+            # All targets present: success true, exit 0.
+            out_ok = root / "out-ok"
+            res = self.run_native(
+                root, cfg, "export-many", TARGET, other,
+                "--from", "2026-01-05", "--to", "2026-01-05",
+                "--output", str(out_ok), "--limit", "1", "--json",
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            data = json.loads(res.stdout)
+            self.assertTrue(data["success"])
+            self.assertEqual([item["success"] for item in data["results"]], [True, True])
+            # --limit 1 applies per target and marks mayHaveMore.
+            limited = json.loads((out_ok / f"{TARGET}_messages.json").read_text(encoding="utf-8"))
+            self.assertEqual(limited["coverage"]["returned"], 1)
+            self.assertTrue(limited["coverage"]["mayHaveMore"])
+
     def test_export_quote_and_history(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

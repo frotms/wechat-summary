@@ -56,7 +56,7 @@ description: 导出本机微信桌面客户端的聊天记录（文字、图片�
 这不是文档承诺，运行时有三层强制：
 
 1. **weflow-cli 命令白名单**：`runWeFlow` 在启动子进程前检查参数，只允许
-   `check` / `sessions` / `contacts` / `media` / `export json|md` / `info`（以及 `--version`/`--help`）。
+   `check` / `sessions` / `contacts` / `media` / `export json|md` / `export-many` / `info`（以及 `--version`/`--help`）。`export-many` 必须至少带一个会话 id。
    `send`、`forward`、`delete`、`edit`、`revoke`、`config`、`fav`、`assistant` 等一律拒绝，退出码 4，`code: WEFLOW_READ_ONLY_VIOLATION`。
 2. **输出路径保护**：导出目录、4.2 的 `baseDir/sandbox/work/home`、表情/语音/媒体映射输出，都不能位于微信账号目录内。
    Node 端（`resolveOutputDir`、`wechat42-export.mjs`）与 Python 端（`lib/safety.py` 的 `assert_outside`）双侧检查；违反时直接失败，不降级为警告。

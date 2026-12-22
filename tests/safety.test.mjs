@@ -12,8 +12,19 @@ test('read-only commands are allowed', () => {
     ['info', '--json', '--sessions-limit', '10'],
     ['export', '123@chatroom', 'json', '--media'],
     ['export', '123@chatroom', 'md'],
+    ['export-many', '123@chatroom', '456@chatroom', '--output', 'D:\\exports\\batch', '--json'],
   ]) {
     assert.doesNotThrow(() => assertReadOnlyWeFlowArgs(args), args.join(' '))
+  }
+})
+
+test('export-many without a talker id is refused', () => {
+  for (const args of [['export-many'], ['export-many', '--output', 'D:\\x'], ['export-many', '--media']]) {
+    assert.throws(
+      () => assertReadOnlyWeFlowArgs(args),
+      (error) => error.code === 'WEFLOW_READ_ONLY_VIOLATION',
+      args.join(' '),
+    )
   }
 })
 

@@ -212,6 +212,52 @@ class NativeCacheTest(unittest.TestCase):
             self.assertEqual(
                 (work / "_native_sticker_seed").read_text(encoding="utf-8"), "new")
 
+    def test_cached_sticker_seed_probes_a_cached_message_sticker(self):
+        """A message id absent from the sticker cache must not look "stale".
+
+        The cached seed is verified against the first message md5 that
+        `find_sticker_file` can actually locate; probing an uncached id used
+        to log NATIVE_STICKER_SEED_STALE and rescan process memory (~1 s) on
+        every export.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "work"
+            work.mkdir()
+            account = root / "account"
+            account.mkdir()
+            (work / "_native_sticker_seed").write_text("cached", encoding="utf-8")
+            uncached = "a" * 32
+            cached = "b" * 32
+            msgs = [
+                {"kind": "sticker", "raw_content": f'<emoji md5="{uncached}"/>'},
+                {"kind": "sticker", "raw_content": f'<emoji md5="{cached}"/>'},
+            ]
+            prepared = []
+
+            def fake_find(_dirs, md5):
+                return "cache/bb/" + md5 if md5 == cached else ""
+
+            def fake_prepare(_dirs, md5, _key, _out):
+                prepared.append(md5)
+                return (f"/tmp/{md5}.png", "image/png") if md5 == cached else ("", "")
+
+            with mock.patch.object(native, "sticker_cache_dirs", return_value=["cache"]), \
+                    mock.patch.object(native, "any_sticker_file", return_value="cache/aa/" + uncached), \
+                    mock.patch.object(native, "find_sticker_file", side_effect=fake_find), \
+                    mock.patch.object(native, "derive_sticker_key",
+                                      side_effect=lambda seed, _wxid: seed.encode()), \
+                    mock.patch.object(native, "find_sticker_seed") as reseed, \
+                    mock.patch.object(native, "prepare_sticker", side_effect=fake_prepare):
+                result = native.prepare_target_stickers(work, account, msgs)
+
+            reseed.assert_not_called()
+            self.assertEqual(result, {cached: f"/tmp/{cached}.png"})
+            # The probe is the cached message id, not the uncached first one.
+            self.assertEqual(prepared[0], cached)
+            self.assertEqual((work / "_native_sticker_seed").read_text(encoding="utf-8"),
+                             "cached")
+
 
 if __name__ == "__main__":
     unittest.main()

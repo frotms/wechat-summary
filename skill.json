@@ -1,6 +1,6 @@
 {
   "name": "wechat-export",
-  "version": "1.16.0",
+  "version": "1.17.0",
   "category": "other/wechat",
   "source": "自建",
   "status": "draft",
@@ -9,6 +9,20 @@
   "createdAt": "2026-11-16",
   "updatedAt": "2026-12-22",
   "changelog": [
+    {
+      "version": "1.17.0",
+      "date": "2026-12-22",
+      "author": "chenxi liu",
+      "changes": [
+        "导出后审计并入 Node 进程：新增 scripts/lib/audit.mjs，用 node:sqlite 只读对账（计数、coverage.boundary 尾部、--deep 逐条 local_id+server_id），导出后自动审计与 audit 子命令默认不再起 Python 子进程；sqlite 不可用或异常时回退 wechat-audit.py",
+        "原生多目标合并为一个 Python 进程：native-backend.py 新增 export-many，一次启动循环导出所有目标，复用 ChatStore/联系人/self_info/表映射/视频索引/文件索引/图片索引；2 目标热缓存 6.45 s → 5.81 s，目标越多收益越大",
+        "wechat-export.mjs：native 且 ≥2 目标、非增量、非 --full-images、无自定义 media-map 且走 single-pass/纯文本时自动走 export-many，先写暂存目录，成包时移入 raw/ 并清理；批量失败自动回退逐目标 export；--summary 双目标 3.4–3.6 s → 2.6 s",
+        "只读命令白名单新增 export-many（必须带至少一个会话 id）",
+        "修复表情缓存 seed 误判：缓存探测改为挑一个已缓存的消息表情做探针（不再必然调用 find_sticker_seed 全量扫描），只读 locate/hardlink 索引；lib/sticker.py 缓存 ffmpeg_exe() 结果",
+        "本机实测：双目标默认导出 3408 条（大群 3019 条）新旧产物文件数/大小/manifest/审计完全一致；audit --deep 整命令 0.61 s",
+        "测试增至 126 项 Node + 96 项 Python"
+      ]
+    },
     {
       "version": "1.16.0",
       "date": "2026-12-22",

@@ -64,6 +64,11 @@ def any_sticker_file(*args, **kwargs):
     return impl(*args, **kwargs)
 
 
+def find_sticker_file(*args, **kwargs):
+    from lib.sticker import find_sticker_file as impl
+    return impl(*args, **kwargs)
+
+
 def find_sticker_seed(*args, **kwargs):
     from lib.sticker import find_seed as impl
     return impl(*args, **kwargs)
@@ -610,8 +615,18 @@ def prepare_target_stickers(work: Path, account: Path, msgs):
     key = derive_sticker_key(seed, wxid)
     out_dir = work / "_native_stickers"
     if seed_source == "cache":
-        probe_id = next(iter(ids))
-        probe, _mime = prepare_sticker(dirs, probe_id, key, str(out_dir))
+        # Verify the cached seed against a sticker that is actually present in
+        # the cache. Probing an arbitrary message md5 used to fail whenever the
+        # first message's sticker was not cached (or already decoded in
+        # out_dir), logging a false "seed stale" and paying a ~1 s process
+        # memory re-scan on every export.
+        probe_id = next(
+            (md5 for md5 in sorted(ids) if find_sticker_file(dirs, md5)), "")
+        if probe_id:
+            probe, _mime = prepare_sticker(dirs, probe_id, key, str(out_dir))
+        else:
+            probe, _mime = prepare_sticker(dirs, os.path.basename(str(sample)),
+                                           key, str(out_dir))
         if not probe:
             print("! [NATIVE_STICKER_SEED_STALE] 缓存 seed 无法解密样本；重新探测",
                   file=sys.stderr)
@@ -631,7 +646,7 @@ def prepare_target_stickers(work: Path, account: Path, msgs):
             except OSError:
                 pass
     result = {}
-    for md5 in ids:
+    for md5 in sorted(ids):
         path, _mime = prepare_sticker(dirs, md5, key, str(out_dir))
         if path:
             result[md5] = path
@@ -1213,42 +1228,49 @@ def prepare_video_index(store, args):
         store.video_index()
 
 
-def cmd_export(args):
-    _cfg, work, account = context()
-    store = make_store(work, account)
-    since = args.date or args.since or None
-    until = args.date or args.until or None
-    limit = int(args.limit or 0) or None
-    if args.media or args.refresh_video_index:
-        prepare_video_index(store, args)
-    msgs = store.messages(args.talker, since=since, until=until, limit=limit)
-    boundary = export_boundary(store, args.talker, since, until)
-    if not msgs:
-        print(json.dumps({"success": False, "code": "NO_MESSAGES",
-                          "error": "未找到消息"}, ensure_ascii=False))
-        return 1
-    if args.media:
-        prepare_target_voices(store, work, args.talker, msgs)
-        image_aliases = prepare_target_images(store, work, account, msgs, args.talker)
-        # Media paths on the already-parsed messages are empty on a cold cache
-        # (images/voices were decrypted after messages() ran). Refresh them
-        # in place instead of re-reading and re-parsing every row.
-        store.resolve_media(msgs, args.talker, image_aliases=image_aliases)
-    # The file index maps attachment basenames -> local docs. Only pay for it
-    # when this export actually has file messages or forwarded records. Note
-    # forwarded *images/videos* also need it (annotate_record_media resolves
-    # them through `store`, which uses the image/video index, not this map).
-    need_files = any(
+def _needs_files(msgs):
+    """The file index maps attachment basenames -> local docs; only pay for it
+    when this export actually has file messages or forwarded records. Note
+    forwarded *images/videos* also need it (annotate_record_media resolves
+    them through `store`, which uses the image/video index, not this map)."""
+    return any(
         item.get("kind") == "file"
         or any(rec.get("kind") == "file"
                for rec in (item.get("content") or {}).get("records") or [])
         for item in msgs
     )
-    files = file_index(work, account) if need_files else {}
+
+
+def _export_one(store, work: Path, account: Path, talker: str, args, state):
+    """Write one target's message JSON (+ assets) into args.output.
+
+    `state` is shared across targets of `export-many`: the video index is
+    refreshed once, the file index is built once on first use and the image
+    index reset by a fresh image decrypt is only rebuilt when needed.
+    Returns the per-target result dict (the same shape `cmd_export` prints).
+    """
+    since = args.date or args.since or None
+    until = args.date or args.until or None
+    limit = int(args.limit or 0) or None
+    msgs = store.messages(talker, since=since, until=until, limit=limit)
+    boundary = export_boundary(store, talker, since, until)
+    if not msgs:
+        return {"talker": talker, "success": False, "code": "NO_MESSAGES",
+                "error": "未找到消息"}
+    if args.media:
+        prepare_target_voices(store, work, talker, msgs)
+        image_aliases = prepare_target_images(store, work, account, msgs, talker)
+        # Media paths on the already-parsed messages are empty on a cold cache
+        # (images/voices were decrypted after messages() ran). Refresh them
+        # in place instead of re-reading and re-parsing every row.
+        store.resolve_media(msgs, talker, image_aliases=image_aliases)
+    if _needs_files(msgs) and state.get("files") is None:
+        state["files"] = file_index(work, account)
+    files = state.get("files") or {}
     rows = [to_weflow(item, store=store, files=files) for item in msgs]
     output = Path(args.output).resolve()
     output.mkdir(parents=True, exist_ok=True)
-    path = output / f"{args.talker}_messages.json"
+    path = output / f"{talker}_messages.json"
     coverage = {
         "requestedLimit": int(args.limit or 0),
         "returned": len(rows),
@@ -1266,14 +1288,74 @@ def cmd_export(args):
         "success": True,
         "format": "json",
         "contract": "weflow-v1",
+        "talker": talker,
         "path": str(path),
         "count": len(rows),
     }
     if args.media:
-        result["media"] = write_assets(store, msgs, output, args.talker, account, work,
+        result["media"] = write_assets(store, msgs, output, talker, account, work,
                                        files=files)
+    return result
+
+
+def cmd_export(args):
+    _cfg, work, account = context()
+    store = make_store(work, account)
+    since = args.date or args.since or None
+    until = args.date or args.until or None
+    limit = int(args.limit or 0) or None
+    if args.media or args.refresh_video_index:
+        prepare_video_index(store, args)
+    state = {"files": None}
+    result = _export_one(store, work, account, args.talker, args, state)
+    if not result.get("success"):
+        print(json.dumps({k: v for k, v in result.items() if k != "talker"},
+                         ensure_ascii=False))
+        return 1
+    # `export` keeps its original result shape (no `talker` key).
+    result.pop("talker", None)
     print(json.dumps(result, ensure_ascii=False))
     return 0
+
+
+def cmd_export_many(args):
+    """Export several talkers in one process.
+
+    Every target used to pay its own Python start-up, ChatStore creation,
+    table_map/contacts/self_info reads, video index load and file index load
+    (~1.0-1.5 s per extra target). One process keeps all of that warm and
+    still writes each target's own `<talker>_messages.json` (and assets) into
+    --output, so the caller's staging layout is unchanged.
+    """
+    _cfg, work, account = context()
+    store = make_store(work, account)
+    if args.media or args.refresh_video_index:
+        prepare_video_index(store, args)
+    state = {"files": None}
+    results = []
+    ok = True
+    for talker in args.talkers:
+        try:
+            result = _export_one(store, work, account, talker, args, state)
+        except Exception as exc:  # noqa: BLE001
+            result = {"talker": talker, "success": False,
+                      "code": "EXPORT_FAILED", "error": str(exc)}
+        finally:
+            # A fresh image decrypt in one target resets the store's image
+            # index; drop it after every target so the next one rescans
+            # work/_images lazily (and a failed target cannot leave a stale
+            # index behind).
+            store._image_index = None
+        if not result.get("success"):
+            ok = False
+        results.append(result)
+    payload = {"success": ok, "format": "json", "contract": "weflow-v1",
+               "results": results}
+    if not ok:
+        payload["code"] = "EXPORT_MANY_PARTIAL"
+        payload["error"] = "部分会话导出失败"
+    print(json.dumps(payload, ensure_ascii=False))
+    return 0 if ok else 1
 
 
 def main():
@@ -1322,6 +1404,20 @@ def main():
         ap.add_argument("--non-interactive", action="store_true")
         ap.add_argument("--json", action="store_true")
         return cmd_export(ap.parse_args(argv[1:]))
+    if command == "export-many":
+        ap = argparse.ArgumentParser()
+        ap.add_argument("talkers", nargs="+")
+        ap.add_argument("--date")
+        ap.add_argument("--from", dest="since")
+        ap.add_argument("--to", dest="until")
+        ap.add_argument("--limit", type=int, default=0)
+        ap.add_argument("--output", required=True)
+        ap.add_argument("--media", action="store_true")
+        ap.add_argument("--refresh-video-index", action="store_true")
+        ap.add_argument("--contract", default="weflow-v1")
+        ap.add_argument("--non-interactive", action="store_true")
+        ap.add_argument("--json", action="store_true")
+        return cmd_export_many(ap.parse_args(argv[1:]))
     return fail(f"不支持的命令: {command}", "UNSUPPORTED_COMMAND")
 
 

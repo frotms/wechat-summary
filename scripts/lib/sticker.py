@@ -255,12 +255,26 @@ def find_seed(wxid: str, sample_file: str, candidates=None):
 # --------------------------------------------------------------------------
 
 def ffmpeg_exe():
-    """An ffmpeg binary: the bundled `imageio-ffmpeg` one, or one on PATH."""
+    """An ffmpeg binary: the bundled `imageio-ffmpeg` one, or one on PATH.
+
+    Resolved once per process: `imageio_ffmpeg.get_ffmpeg_exe()` validates the
+    binary with a subprocess (~0.3 s) on first call, and `decode_wxgf` used to
+    pay that for every decoded sticker.
+    """
+    global _FFMPEG_EXE
+    if _FFMPEG_EXE is not None:
+        return _FFMPEG_EXE
+    path = ""
     try:
         import imageio_ffmpeg
-        return imageio_ffmpeg.get_ffmpeg_exe()
+        path = imageio_ffmpeg.get_ffmpeg_exe()
     except Exception:
-        return shutil.which("ffmpeg")
+        path = shutil.which("ffmpeg") or ""
+    _FFMPEG_EXE = path or ""
+    return _FFMPEG_EXE
+
+
+_FFMPEG_EXE = None
 
 
 def decode_wxgf(data: bytes, out_dir: str, stem: str):

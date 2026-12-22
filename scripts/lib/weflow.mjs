@@ -152,7 +152,7 @@ function quoteShellArg(arg) {
 // weflow-cli ships mutating commands (send/forward/fav/config/...). This skill
 // is read-only by contract, so `runWeFlow` refuses anything outside this list.
 // Adding a command here is a deliberate scope change, not a convenience.
-const READ_ONLY_COMMANDS = new Set(['check', 'sessions', 'contacts', 'media', 'export', 'info'])
+const READ_ONLY_COMMANDS = new Set(['check', 'sessions', 'contacts', 'media', 'export', 'export-many', 'info'])
 const READ_ONLY_FLAGS = new Set(['--version', '-v', '--help', '-h'])
 const READ_ONLY_EXPORT_FORMATS = new Set(['json', 'md'])
 
@@ -188,6 +188,17 @@ export function assertReadOnlyWeFlowArgs(args) {
       throw new ExportError(`拒绝执行 export ${format || '(缺少格式)'}（只读约束）`, {
         code: 'WEFLOW_READ_ONLY_VIOLATION',
         hints: ['只允许 export <会话> json|md'],
+      })
+    }
+  }
+  if (first === 'export-many') {
+    // The first argument after the command is the first talker id. Only the
+    // bundled native backend implements `export-many`; external weflow-cli
+    // never sees it because `exportMany` checks isNativeWeflow() first.
+    const talker = String(list[1] || '')
+    if (!talker || talker.startsWith('-')) {
+      throw new ExportError('拒绝执行 export-many（缺少会话 ID）', {
+        code: 'WEFLOW_READ_ONLY_VIOLATION',
       })
     }
   }
@@ -415,6 +426,46 @@ export function exportJson(ctx, options) {
     if (res.status !== 0) {
       const stderr = String(res.stderr || '').trim()
       throw new ExportError(`weflow-cli 导出失败（退出码 ${res.status}）${stderr ? `\n${stderr.slice(-1200)}` : ''}`, {
+        code: 'JSON_EXPORT_FAILED',
+      })
+    }
+    throw error
+  }
+}
+
+/**
+ * Export several talkers in one native backend process (`export-many`).
+ *
+ * The per-target attributes mirror `exportJson`; the backend writes each
+ * `<talker>_messages.json` (+ `<talker>_assets/`) into `options.outputDir`
+ * and returns `{ success, results: [...] }` where every entry has the same
+ * shape `exportJson` returns plus `talker`. Returns null when the backend is
+ * not the bundled native one (external weflow-cli has no `export-many`).
+ */
+export function exportMany(ctx, options) {
+  if (!isNativeWeflow(ctx)) return null
+  const talkers = (options.talkers || []).map(String).filter(Boolean)
+  if (!talkers.length) return { success: true, results: [] }
+  const args = [
+    'export-many', ...talkers,
+    '--contract', 'weflow-v1',
+    '--output', options.outputDir,
+    '--limit', String(options.limit ?? 0),
+    '--non-interactive',
+    '--json',
+  ]
+  if (options.dateArg) args.push('--date', options.dateArg)
+  if (options.fromArg) args.push('--from', options.fromArg)
+  if (options.toArg) args.push('--to', options.toArg)
+  if (options.media) args.push('--media')
+
+  const res = runWeFlow(ctx, args, { timeoutMs: options.timeoutMs, allowNonZero: true })
+  try {
+    return parseJsonOutput(res.stdout)
+  } catch (error) {
+    if (res.status !== 0) {
+      const stderr = String(res.stderr || '').trim()
+      throw new ExportError(`weflow-cli 批量导出失败（退出码 ${res.status}）${stderr ? `\n${stderr.slice(-1200)}` : ''}`, {
         code: 'JSON_EXPORT_FAILED',
       })
     }
